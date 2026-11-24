@@ -1,6 +1,6 @@
 # transcribe — design
 
-Date: 2026-11-24. Status: approved pending owner review.
+Date: 2026-11-24. Status: draft for the owner's approval.
 
 ## Intent
 
