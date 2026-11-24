@@ -68,6 +68,30 @@ def app_name_for(tokens: TokenStore, token: str) -> str | None:
     return tokens.check(token) if token else None
 
 
+async def _disconnect(request: Request) -> None:
+    """Returns once the client has gone (the body is already read)."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+async def _unless_disconnected(request: Request, work):
+    """Await ``work``; if the client disconnects first, cancel it (a queued
+    clip is then dropped before it reaches the model) and answer 499."""
+    task = asyncio.ensure_future(work)
+    gone = asyncio.ensure_future(_disconnect(request))
+    try:
+        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        gone.cancel()
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})  # let the scheduler drop the job
+    if task.cancelled():
+        raise ApiError(499, "client_closed", "The client closed the request.",
+                       "invalid_request_error")
+    return task.result()
+
+
 def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHolder, *,
                stream_idle_s: float = 60.0, max_streams: int = 8) -> FastAPI:
     scheduler = Scheduler()
@@ -209,7 +233,8 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
                 fallback=settings.fallback_language, prompt=prompt)
 
         try:
-            result = await scheduler.submit_clip(job, timeout=CLIP_TIMEOUT)
+            result = await _unless_disconnected(
+                request, scheduler.submit_clip(job, timeout=CLIP_TIMEOUT))
         except QueueFull:
             raise ApiError(503, "queue_full", "Too many clips are waiting; retry shortly.",
                            "server_error", {"Retry-After": "5"})
