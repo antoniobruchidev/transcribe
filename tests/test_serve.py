@@ -26,8 +26,9 @@ def test_all_interfaces_without_tls_refused(host):
 
 
 def test_cert_without_key_refused():
-    with pytest.raises(SystemExit):
-        check_bind(Settings(host="0.0.0.0", tls_cert="c.pem"))
+    for host in ("0.0.0.0", "127.0.0.1"):
+        with pytest.raises(SystemExit):
+            check_bind(Settings(host=host, tls_cert="c.pem"))
 
 
 def test_non_loopback_with_tls_ok():
@@ -41,7 +42,6 @@ def _serve_ephemeral(config_home, factory):
 def test_offline_env_set_before_engine(config_home, monkeypatch):
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
     seen = {}
-    holder = {}
 
     def factory(model, device, compute_type):
         seen["offline"] = os.environ.get("HF_HUB_OFFLINE")
@@ -52,22 +52,38 @@ def test_offline_env_set_before_engine(config_home, monkeypatch):
     assert seen["offline"] == "1"
 
 
-def test_missing_model_message_names_download(config_home, caplog):
-    def factory(model, device, compute_type):
-        raise OSError("no such model")
-
+def _fail_with(config_home, caplog, monkeypatch, exc):
     holders = []
     orig = serve_mod.EngineHolder
-    serve_mod.EngineHolder = lambda: holders.append(orig()) or holders[-1]
-    try:
-        with caplog.at_level(logging.ERROR, logger="transcribe.serve"):
-            with pytest.raises(SystemExit) as e:
-                _serve_ephemeral(config_home, factory)
-    finally:
-        serve_mod.EngineHolder = orig
+    monkeypatch.setattr(serve_mod, "EngineHolder", lambda: holders.append(orig()) or holders[-1])
+
+    def factory(model, device, compute_type):
+        raise exc
+
+    with caplog.at_level(logging.ERROR, logger="transcribe.serve"):
+        with pytest.raises(SystemExit) as e:
+            _serve_ephemeral(config_home, factory)
     assert e.value.code == 1
-    assert "transcribe download" in holders[0].error
+    return holders[0].error
+
+
+def test_missing_model_message_names_download(config_home, caplog, monkeypatch):
+    err = _fail_with(config_home, caplog, monkeypatch, FileNotFoundError("no snapshot"))
+    assert "not downloaded" in err and "transcribe download" in err
     assert "transcribe download" in caplog.text
+
+
+def test_other_load_failure_shows_cause_and_traceback(config_home, caplog, monkeypatch):
+    err = _fail_with(config_home, caplog, monkeypatch, RuntimeError("CUDA driver mismatch\nline2"))
+    assert "transcribe download" not in err
+    assert "failed to load on cpu/int8" in err and "RuntimeError: CUDA driver mismatch line2" in err
+    assert "transcribe setup" in err
+    assert "Traceback" in caplog.text and "CUDA driver mismatch" in caplog.text
+
+
+def test_long_error_truncated():
+    msg = serve_mod.load_error_message(Settings(), RuntimeError("x" * 1000))
+    assert len(msg) < 400
 
 
 def test_healthz_loaded_false_while_loading(config_home):

@@ -26,6 +26,8 @@ def _is_loopback(host: str) -> bool:
 
 
 def check_bind(settings: Settings) -> None:
+    if bool(settings.tls_cert) != bool(settings.tls_key):
+        raise SystemExit("set both tls_cert and tls_key, or neither")
     if _is_loopback(settings.host) or (settings.tls_cert and settings.tls_key):
         return
     raise SystemExit(f"refusing to listen on {settings.host} without TLS: set tls_cert and tls_key")
@@ -50,8 +52,21 @@ def install_log_filter() -> None:
             lg.addFilter(_StripQuery())
 
 
-MISSING_MODEL = ("could not load model {model!r} ({err}); "
-                 "run `transcribe download` to fetch it, then start again")
+def _is_missing_model(e: Exception) -> bool:
+    if isinstance(e, FileNotFoundError):  # includes huggingface_hub LocalEntryNotFoundError
+        return True
+    text = str(e).lower()
+    return isinstance(e, (OSError, ValueError)) and ("snapshot" in text or "local cache" in text
+                                                    or "locate the file" in text)
+
+
+def load_error_message(settings: Settings, e: Exception) -> str:
+    if _is_missing_model(e):
+        return (f"model {settings.model!r} is not downloaded: run `transcribe download`, "
+                "then start again")
+    detail = " ".join(f"{type(e).__name__}: {e}".split())[:200]
+    return (f"model {settings.model!r} failed to load on {settings.device}/{settings.compute_type} "
+            f"({detail}); check the server log, or re-run `transcribe setup`")
 
 
 def start_loading(settings: Settings, holder: EngineHolder, engine_factory: Callable,
@@ -60,8 +75,8 @@ def start_loading(settings: Settings, holder: EngineHolder, engine_factory: Call
         try:
             holder.engine = engine_factory(settings.model, settings.device, settings.compute_type)
         except Exception as e:
-            holder.error = MISSING_MODEL.format(model=settings.model, err=type(e).__name__)
-            log.error(holder.error)
+            holder.error = load_error_message(settings, e)
+            log.exception(holder.error)
             on_failure()
 
     t = threading.Thread(target=load, name="model-load", daemon=True)
