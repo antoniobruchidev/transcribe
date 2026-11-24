@@ -4,6 +4,7 @@ Scripted passes give word timings in absolute stream seconds; the fake engine
 shifts them to the buffer it is handed, like Whisper's buffer-relative times.
 """
 import numpy as np
+import pytest
 
 from transcribe.engine import Result, Segment, Word
 from transcribe.stream import StreamState
@@ -415,3 +416,77 @@ def test_respelled_and_retimed_number_is_not_repeated():
         events += step(s, engine)
     events += s.flush(engine)
     assert finals(events) == ["it costs 25", "euro", "ok"]
+
+
+# Re-review probes: short words re-timed by real-model jitter (start moves of
+# 0.00-0.06 s measured on large-v3) must not release committed words again.
+
+def run_passes(passes, flush=False):
+    s = state()
+    engine = scripted(s, passes + [passes[-1]])
+    events = []
+    for _ in passes:
+        events += step(s, engine)
+    if flush:
+        events += s.flush(engine)
+    return finals(events)
+
+
+def test_short_word_retimed_later_does_not_repeat_the_run():
+    base = [("compro", 0.0, 0.4), ("pane", 0.4, 0.8), ("e", 0.8, 0.88), ("vino", 0.9, 1.4)]
+    later = [("compro", 0.0, 0.4), ("pane", 0.4, 0.83), ("e", 0.85, 0.93),
+             ("vino", 0.95, 1.4), ("rosso", 1.5, 1.9)]
+    assert run_passes([base, base, later, later], flush=True) == ["compro pane e vino", "rosso"]
+
+
+def test_whole_run_retimed_earlier_does_not_repeat():
+    base = [("ciao", 0.3, 0.6), ("a", 0.6, 0.7), ("tutti", 0.7, 1.1)]
+    earlier = [(t, a - 0.1, b - 0.1) for t, a, b in base] + [("bene", 1.4, 1.8)]
+    assert run_passes([base, base, earlier, earlier]) == ["ciao a tutti", "bene"]
+
+
+@pytest.mark.parametrize("shift", [-0.06, 0.10])
+def test_run_with_short_words_shifted_does_not_repeat(shift):
+    # +0.10 s is the boundary case: MARGIN (0.12 s, strict) clears it with room
+    # for float error, and is still shorter than any word a speaker repeats.
+    base = [("so", 0.3, 0.5), ("a", 0.5, 0.6), ("che", 0.6, 0.75), ("ora", 0.75, 1.1)]
+    moved = [(t, a + shift, b + shift) for t, a, b in base] + [("vieni", 1.3, 1.7)]
+    assert run_passes([base, base, moved, moved]) == ["so a che ora", "vieni"]
+
+
+@pytest.mark.parametrize("length, shift", [(0.06, -0.04), (0.10, -0.06)])
+def test_tiny_word_shifted_earlier_does_not_repeat(length, shift):
+    base = [("pane", 0.0, 0.5), ("e", 0.5, 0.5 + length), ("vino", 0.5 + length, 1.0)]
+    moved = [("pane", 0.0, 0.5 + shift), ("e", 0.5 + shift, 0.5 + length + shift),
+             ("vino", 0.5 + length, 1.0), ("rosso", 1.1, 1.5)]
+    assert run_passes([base, base, moved, moved]) == ["pane e vino", "rosso"]
+
+
+def test_long_word_after_a_widely_stretched_word_is_kept():
+    stretched = [("compro", 0.0, 0.4), ("pane", 0.4, 1.2)]  # covers "e vino"
+    heard = [("compro", 0.0, 0.4), ("pane", 0.4, 0.7), ("e", 0.72, 0.8), ("vino", 0.85, 1.4)]
+    assert run_passes([stretched, stretched, heard, heard]) == ["compro pane", "e vino"]
+
+
+def test_backstop_when_the_pad_is_too_short_for_the_tail():
+    # Reported 0.45 s early: past the 0.3 s pad, so the tail is still in the
+    # buffer; it is heard again as "left," and must not become a final.
+    words = [("Front,", 0.2, 0.6), ("left.", 0.6, 1.4),
+             ("Front,", 2.2, 2.6), ("right.", 2.6, 3.0)]
+    s = state()
+    engine = FakeEngine(Speech(s, words, early=0.45))
+    events = []
+    for _ in range(5):
+        events += step(s, engine)
+    s.feed(pcm(0.5))
+    events += s.flush(engine)
+    assert " ".join(finals(events)) == "Front, left. Front, right."
+
+
+def test_real_repetition_across_a_sentence_end_survives():
+    # "No." is committed (and cut after) while the second "No," is still
+    # unconfirmed; that next word shares its text, so no tail guard is set.
+    passes = [[("No.", 0.0, 0.3)],
+              [("No.", 0.0, 0.3), ("No,", 0.5, 0.8)],
+              [("No,", 0.5, 0.8), ("grazie.", 0.8, 1.3)]]
+    assert " ".join(run_passes(passes, flush=True)) == "No. No, grazie."

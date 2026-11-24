@@ -32,7 +32,7 @@ from transcribe.languages import choose
 
 SAMPLE_RATE = 16000
 PASS_EVERY = SAMPLE_RATE  # samples of new audio between passes
-MARGIN = 0.1  # seconds of timestamp jitter between passes
+MARGIN = 0.12  # seconds: a re-decoded word's start moves less than this
 CUT_PAD = 0.3  # most audio kept past a sentence-final word's reported end
 CUT_GAP = 0.05  # least room left before the next word when padding a cut
 LANGUAGE = re.compile(r"[a-z]{2,3}")
@@ -77,6 +77,7 @@ class StreamState:
         self._language: str | None = None  # held for the current sentence
         self._decoded_in: str | None = None  # language of the last decode
         self._committed: list[_Word] = []  # committed words still near the buffer
+        self._tail: _Word | None = None  # sentence-final word the buffer was cut after
         self._prev: list[_Word] = []  # last pass's unconfirmed words
         self._partial = ""
         self._queued: list[dict] = []  # events produced by feed()
@@ -158,41 +159,59 @@ class StreamState:
         return self._fresh(words)
 
     def _fresh(self, words: list[_Word]) -> list[_Word]:
-        """Drop the leading words that re-decode committed ones.
+        """Drop the words of this pass that re-decode committed ones.
 
-        A word lines up with the committed word it overlaps most. It is a
-        re-decode when its text matches that word and it starts more than
-        ``MARGIN`` before that word's end (so a real repetition, "no no",
-        survives timestamp jitter); when it starts before that word's middle,
-        whatever its text (a re-spelling: "25" heard again as "twenty five",
-        whose later parts are dropped too while they start inside it); or
-        when it overlaps nothing and ends before the last committed word
-        starts. The first other word and everything after it are fresh.
+        Each word is judged on its own, in order. It is a re-decode when:
+
+        1. a committed word with the same text starts less than ``MARGIN``
+           from it (the usual case: the same word, re-timed by jitter; a real
+           repetition such as "no no" starts a word's length later);
+        2. its middle lies inside a committed word (a re-spelling, "25" heard
+           again as "twenty five", or a re-decode re-timed past ``MARGIN``),
+           unless that committed word was already re-heard by its text
+           earlier in this pass: then the word is new audio that the
+           committed word's stretched end had covered ("pane" ... "e vino");
+        3. it ends before the last committed word starts (older committed
+           audio still in the buffer); or
+        4. it is the sentence-final word just cut after, heard again from its
+           leftover tail at the buffer's start (see ``_commit``).
         """
         if not self._committed:
             return words
         last = self._committed[-1]
-        respelled: _Word | None = None
-        for i, w in enumerate(words):
-            c = max(self._committed, key=lambda c: _overlap(w, c))
-            if _overlap(w, c) <= 0:
-                if w.end <= last.start:
-                    continue
-                return words[i:]
-            if _norm(w.text) == _norm(c.text) and w.start < c.end - MARGIN:
+        reheard: list[_Word] = []  # committed words this pass re-heard by text
+        fresh = []
+        for w in words:
+            same = [c for c in self._committed
+                    if _norm(c.text) == _norm(w.text) and abs(w.start - c.start) < MARGIN]
+            if same:
+                reheard.append(min(same, key=lambda c: abs(w.start - c.start)))
                 continue
-            if w.start < (c.start + c.end) / 2 or (c is respelled and w.start < c.end - MARGIN):
-                respelled = c
+            middle = (w.start + w.end) / 2
+            inside = next((c for c in self._committed if c.start <= middle < c.end), None)
+            if inside is not None and not any(c is inside for c in reheard):
+                if _norm(inside.text) == _norm(w.text):
+                    reheard.append(inside)
                 continue
-            return words[i:]
-        return []
+            if w.end <= last.start:
+                continue
+            if (self._tail is not None and _norm(w.text) == _norm(self._tail.text)
+                    and w.start < self._offset + CUT_PAD):
+                continue
+            fresh.append(w)
+        return fresh
 
     def _commit(self, words: list[_Word], events: list[dict]) -> None:
         events.append({"final": _join(words)})
         self._committed += words
         ends = [i for i, w in enumerate(words) if _ends_sentence(w.text)]
         if ends:
-            self._cut(self._cut_after(words[ends[-1]], words[ends[-1] + 1:] + self._prev))
+            word, following = words[ends[-1]], words[ends[-1] + 1:] + self._prev
+            self._cut(self._cut_after(word, following))
+            # Backstop for a pad too short to clear the word's tail. When the
+            # next word has the same text it is a real repetition ("No. No").
+            repeated = bool(following) and _norm(following[0].text) == _norm(word.text)
+            self._tail = None if repeated else word
             self._next_sentence()
         self._committed = ([w for w in self._committed if w.end > self._offset]
                            or self._committed[-1:])
@@ -226,6 +245,7 @@ class StreamState:
         if taken:
             self._commit(taken, self._queued)
         self._cut(need if upto is None else taken[-1].end)
+        self._tail = None
         self._next_sentence()
         self._emit_partial(self._queued)
 
