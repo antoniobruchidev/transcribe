@@ -91,8 +91,8 @@ def _token(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="transcribe", description="Whisper speech-to-text service")
     sub = parser.add_subparsers(dest="command", required=True, metavar="command")
-    for name, help_text in {**COMMANDS, "selftest": argparse.SUPPRESS}.items():
-        p = sub.add_parser(name, help=help_text)
+    for name, help_text in {**COMMANDS, "selftest": None}.items():
+        p = sub.add_parser(name, **({"help": help_text} if help_text else {}))
         p.set_defaults(func={"token": _token, "serve": _serve, "setup": _setup,
                                      "download": _download,
                                      "selftest": _selftest}.get(name, _not_implemented))
