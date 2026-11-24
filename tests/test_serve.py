@@ -1,3 +1,4 @@
+import io
 import logging
 import os
 import threading
@@ -9,7 +10,7 @@ from fakes import FakeEngine
 from transcribe import serve as serve_mod
 from transcribe.app import EngineHolder, create_app
 from transcribe.config import Settings
-from transcribe.serve import check_bind, install_log_filter, serve
+from transcribe.serve import build_config, check_bind, serve
 from transcribe.tokens import TokenStore
 
 
@@ -99,33 +100,45 @@ def test_healthz_loaded_false_while_loading(config_home):
         assert c.get("/healthz").json()["loaded"] is True
 
 
-class _Capture(logging.Handler):
-    def __init__(self):
-        super().__init__()
-        self.lines = []
-
-    def emit(self, record):
-        self.lines.append(self.format(record))
-
-
-def test_tokens_never_reach_logs():
-    install_log_filter()
-    cap = _Capture()
-    cap.setFormatter(logging.Formatter("%(message)s"))
-    token = "SECRET-token-value"
-    loggers = [logging.getLogger("uvicorn.error"), logging.getLogger("uvicorn.access")]
-    for lg in loggers:
-        lg.addHandler(cap)
-        lg.setLevel(logging.INFO)
+@pytest.fixture
+def served_logs(config_home):
+    """Logging as `serve` configures it, with every handler writing to one buffer."""
+    tokens = TokenStore(config_home / "tokens.json")
+    holder = EngineHolder()
+    holder.engine = FakeEngine()
+    app = create_app(Settings(), tokens, holder)
+    build_config(Settings(), app)
+    handlers = {h for name in ("transcribe", "uvicorn")
+                for h in logging.getLogger(name).handlers}
+    buf = io.StringIO()
+    old = [(h, h.setStream(buf)) for h in handlers]
     try:
-        logging.getLogger("uvicorn.error").info(
-            '%s - "WebSocket %s" [accepted]', "127.0.0.1:5000", f"/v1/stream?token={token}&x=1")
-        logging.getLogger("uvicorn.access").info(
-            '%s - "%s %s HTTP/%s" %d', "127.0.0.1:5000", "GET", f"/v1/stream?token={token}", "1.1", 200)
+        yield app, tokens, buf
     finally:
-        for lg in loggers:
-            lg.removeHandler(cap)
-    assert len(cap.lines) == 2
-    for line in cap.lines:
+        for h, stream in old:
+            h.setStream(stream)
+
+
+def test_app_request_lines_are_logged(served_logs):
+    app, tokens, buf = served_logs
+    token = tokens.add("logged-app")
+    with TestClient(app) as c:
+        assert c.get("/v1/models", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    assert "app=logged-app route=/v1/models" in buf.getvalue()
+    assert "INFO" in buf.getvalue()
+
+
+def test_tokens_never_reach_logs(served_logs):
+    *_, buf = served_logs
+    token = "SECRET-token-value"
+    path = f"/v1/stream?token={token}&x=1"
+    logging.getLogger("uvicorn.error").info('%s - "WebSocket %s" [accepted]', "127.0.0.1:5000", path)
+    logging.getLogger("transcribe.http").info("route=%s", path)
+    # a logger no one configured by name: the handler, not the logger, filters
+    logging.getLogger("transcribe.some.child").warning("request line %s", path)
+    logging.getLogger("uvicorn.error").warning(f"unformatted {path}")
+    lines = buf.getvalue().splitlines()
+    assert len(lines) == 4
+    for line in lines:
         assert token not in line
         assert "/v1/stream" in line and "?" not in line

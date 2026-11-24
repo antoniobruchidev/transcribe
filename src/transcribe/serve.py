@@ -1,9 +1,11 @@
 """`transcribe serve`: TLS rule, background model load, token-safe logging."""
 from __future__ import annotations
 
+import copy
 import ipaddress
 import logging
 import os
+import re
 import threading
 from typing import Callable
 
@@ -33,23 +35,38 @@ def check_bind(settings: Settings) -> None:
     raise SystemExit(f"refusing to listen on {settings.host} without TLS: set tls_cert and tls_key")
 
 
+_QUERY = re.compile(r"(?<=\S)\?[^\s\"']*")
+
+
 class _StripQuery(logging.Filter):
     """uvicorn logs request paths with their query string; the stream token lives there."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple):
-            record.args = tuple(a.split("?", 1)[0] if isinstance(a, str) and "?" in a else a
+        if isinstance(record.args, tuple) and record.args:
+            record.args = tuple(_QUERY.sub("", a) if isinstance(a, str) else a
                                 for a in record.args)
-        elif isinstance(record.msg, str) and "?" in record.msg and not record.args:
-            record.msg = record.msg.split("?", 1)[0]
+        elif not record.args and isinstance(record.msg, str):
+            record.msg = _QUERY.sub("", record.msg)
         return True
 
 
-def install_log_filter() -> None:
-    for name in ("uvicorn.error", "uvicorn.access"):
-        lg = logging.getLogger(name)
-        if not any(isinstance(f, _StripQuery) for f in lg.filters):
-            lg.addFilter(_StripQuery())
+def log_config() -> dict:
+    """uvicorn's logging config, plus the app's own ``transcribe.*`` loggers at
+    INFO. The query filter sits on every handler, so it covers each record a
+    handler writes, whichever logger (or child logger) it came from."""
+    cfg = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    cfg["filters"] = {"strip_query": {"()": _StripQuery}}
+    for handler in cfg["handlers"].values():
+        handler["filters"] = ["strip_query"]
+    cfg["loggers"]["transcribe"] = {"handlers": ["default"], "level": "INFO"}
+    return cfg
+
+
+def build_config(settings: Settings, app) -> uvicorn.Config:
+    # websockets' sans-I/O implementation: the legacy one is deprecated
+    return uvicorn.Config(app, host=settings.host, port=settings.port, access_log=False,
+                          ssl_certfile=settings.tls_cert, ssl_keyfile=settings.tls_key,
+                          ws="websockets-sansio", log_config=log_config())
 
 
 def _is_missing_model(e: Exception) -> bool:
@@ -91,9 +108,7 @@ def serve(settings: Settings, *, engine_factory: Callable | None = None) -> None
         from transcribe.engine import FasterWhisperEngine as engine_factory
     holder = EngineHolder()
     app = create_app(settings, TokenStore(config_dir() / "tokens.json"), holder)
-    config = uvicorn.Config(app, host=settings.host, port=settings.port, access_log=False,
-                            ssl_certfile=settings.tls_cert, ssl_keyfile=settings.tls_key)
-    install_log_filter()
+    config = build_config(settings, app)
 
     class Server(uvicorn.Server):
         async def startup(self, sockets=None):
