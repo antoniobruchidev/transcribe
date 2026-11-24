@@ -1,9 +1,11 @@
+import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from transcribe.config import load_settings
-from transcribe.setup_cmd import run_download, run_setup
+from transcribe.setup_cmd import install_source, run_download, run_setup, source_from_direct_url
 
 RULE = "A clip recognised as anything other than {} is transcribed again in English."
 
@@ -32,18 +34,26 @@ class Rig:
         self.runner_rc = runner_rc
         self.captured = []
         self.selftest_rc = 0
+        self.source = "git+https://example.invalid/transcribe@abc123"
+        self.runner_raises = None
+        self.capture_raises = None
+        self.download_raises = None
 
     def say(self, text):
         self.said.append(text)
 
     def runner(self, cmd):
         self.ran.append(cmd)
+        if self.runner_raises is not None:
+            raise self.runner_raises
         if cmd[-1] == "selftest":
             return self.selftest_rc
         return self.runner_rc
 
     def downloader(self, model):
         self.downloaded.append(model)
+        if self.download_raises is not None:
+            raise self.download_raises
         return Path("/models") / model
 
     def tester(self, settings):
@@ -54,10 +64,13 @@ class Rig:
 
     def run(self):
         return run_setup(self.ask, self.say, self.runner, self.downloader, self.tester,
-                         detect_gpu=lambda: self.detect, capture=self.capture)
+                         detect_gpu=lambda: self.detect, capture=self.capture,
+                         source=lambda: self.source)
 
     def capture(self, cmd):
         self.captured.append(cmd)
+        if self.capture_raises is not None:
+            raise self.capture_raises
         return "/uvbin\n"
 
 
@@ -85,9 +98,8 @@ def test_amd_setup_installs_given_wheel(tmp_path):
     rig = Rig("amd", str(wheel), "en", "", "", "n")
     assert rig.run() == 0
     assert any("https://github.com/OpenNMT/CTranslate2/releases" in t for t in rig.said)
-    cmd = rig.ran[0]
-    assert cmd[:4] == ["uv", "tool", "install", "--reinstall"]
-    assert cmd[-2:] == ["--with", str(wheel)]
+    assert rig.ran[0] == ["uv", "tool", "install", "--reinstall", rig.source,
+                          "--with", str(wheel)]
     assert rig.captured == [["uv", "tool", "dir", "--bin"]]
     assert rig.ran[1] == ["/uvbin/transcribe", "selftest"]
     assert rig.tested == []  # GPU build is tested in its own environment
@@ -95,20 +107,49 @@ def test_amd_setup_installs_given_wheel(tmp_path):
     assert (s.device, s.compute_type) == ("cuda", "float16")
 
 
-def test_checkout_install_uses_checkout_path(tmp_path):
-    wheel = tmp_path / "w.whl"
-    wheel.write_text("x")
-    rig = Rig("nvidia", str(wheel), "en", "", "", "n")
-    rig.run()
-    # running from this repo: the install target is the checkout, not the name
-    assert "transcribe-service" not in rig.ran[0]
-    assert (Path(rig.ran[0][4]) / "pyproject.toml").exists()
+def test_nvidia_needs_no_wheel_and_names_the_cuda_libraries():
+    rig = Rig("nvidia", "en", "", "", "n")
+    assert rig.run() == 0
+    assert rig.ran == [] and rig.captured == []  # the default install is a CUDA build
+    assert not any("wheel" in p for p in rig.ask.prompts)
+    assert any("cuBLAS" in t and "cuDNN 9" in t and "CUDA 12" in t for t in rig.said)
+    assert [(t.device, t.compute_type) for t in rig.tested] == [("cuda", "float16")]
+    s = load_settings()
+    assert (s.device, s.compute_type) == ("cuda", "float16")
+
+
+def test_nvidia_failed_selftest_names_the_missing_libraries(home):
+    rig = Rig("nvidia", "en", "", "", test_result=RuntimeError("libcublas.so.12: not found"))
+    assert rig.run() == 1
+    after = rig.said[rig.said.index("Test transcription failed: libcublas.so.12: not found"):]
+    assert any("cuBLAS" in t and "cuDNN 9" in t for t in after)
+    assert not (home / ".config/systemd/user/transcribe.service").exists()
+
+
+@pytest.mark.parametrize("direct_url, expected", [
+    (None, "transcribe-service"),
+    ({"url": "https://github.com/someone/transcribe",
+      "vcs_info": {"vcs": "git", "commit_id": "0123abc", "requested_revision": "main"}},
+     "git+https://github.com/someone/transcribe@0123abc"),
+    ({"url": "file:///home/me/src/transcribe", "dir_info": {}}, "/home/me/src/transcribe"),
+    ({"url": "file:///home/me/my%20src/transcribe", "dir_info": {"editable": True}},
+     "/home/me/my src/transcribe"),
+    ({"url": "file:///tmp/transcribe_service-0.1.0-py3-none-any.whl",
+      "archive_info": {}}, "/tmp/transcribe_service-0.1.0-py3-none-any.whl"),
+])
+def test_reinstall_source_from_direct_url(direct_url, expected):
+    text = None if direct_url is None else json.dumps(direct_url)
+    assert source_from_direct_url(text) == expected
+
+
+def test_dev_install_reinstalls_from_this_checkout():
+    assert (Path(install_source()) / "pyproject.toml").is_file()
 
 
 def test_wheel_path_must_exist(tmp_path):
     wheel = tmp_path / "good.whl"
     wheel.write_text("x")
-    rig = Rig("nvidia", str(tmp_path / "missing.whl"), str(tmp_path / "notwheel.txt"),
+    rig = Rig("amd", str(tmp_path / "missing.whl"), str(tmp_path / "notwheel.txt"),
               str(wheel), "en", "", "", "n")
     (tmp_path / "notwheel.txt").write_text("x")
     assert rig.run() == 0
@@ -246,3 +287,43 @@ def test_selftest_subcommand_exit_codes(config_home, monkeypatch, capsys):
     monkeypatch.setattr(setup_cmd, "real_tester", boom)
     assert main(["selftest"]) == 1
     assert "no kernel image" in capsys.readouterr().out
+
+
+def test_missing_uv_is_a_clear_error(tmp_path):
+    wheel = tmp_path / "w.whl"
+    wheel.write_text("x")
+    rig = Rig("amd", str(wheel))
+    rig.runner_raises = FileNotFoundError(2, "No such file or directory", "uv")
+    assert rig.run() == 1
+    assert any("`uv` was not found" in t for t in rig.said)
+
+
+@pytest.mark.parametrize("error", [
+    subprocess.CalledProcessError(2, ["uv", "tool", "dir", "--bin"]),
+    FileNotFoundError(2, "No such file or directory", "uv"),
+])
+def test_uv_tool_dir_failure_is_a_clear_error(tmp_path, error):
+    wheel = tmp_path / "w.whl"
+    wheel.write_text("x")
+    rig = Rig("amd", str(wheel))
+    rig.capture_raises = error
+    assert rig.run() == 1
+    assert any("uv tool dir --bin" in t for t in rig.said)
+    assert not any(c[-1] == "selftest" for c in rig.ran)
+
+
+def test_failed_download_is_a_clear_error_and_saves_nothing(config_home):
+    rig = Rig("cpu", "it", "", "")
+    rig.download_raises = OSError("offline")
+    assert rig.run() == 1
+    assert "Downloading Systran/faster-whisper-large-v3 failed: OSError: offline" in rig.said
+    assert rig.tested == []
+    assert not (config_home / "config.json").exists()
+
+
+def test_download_command_failure_returns_1(capsys):
+    def boom(model):
+        raise ValueError("Repo id must be in the form 'repo_name'")
+
+    assert run_download("/not/a/repo", boom) == 1
+    assert "Downloading /not/a/repo failed: ValueError: Repo id" in capsys.readouterr().out

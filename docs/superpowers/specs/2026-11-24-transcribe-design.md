@@ -157,10 +157,12 @@ running is never interrupted. Clip request timeout 120 s → 504.
 
 - `uv tool install transcribe` (or from a checkout), then `transcribe setup`,
   interactive:
-  1. Device: CPU, NVIDIA (CUDA), or AMD (ROCm). For a GPU it installs the
-     matching CTranslate2 build into the tool's environment; for ROCm that is
-     the wheel from CTranslate2's GitHub releases, which setup asks the user
-     to download or point at (setup never fetches unpinned binaries itself).
+  1. Device: CPU, NVIDIA (CUDA), or AMD (ROCm). NVIDIA needs no install
+     step: the PyPI CTranslate2 wheel is already a CUDA build, and setup says
+     cuBLAS for CUDA 12 and cuDNN 9 must be on the system, then relies on the
+     self-test. For ROCm it installs the wheel from CTranslate2's GitHub
+     releases, which setup asks the user to download or point at (setup never
+     fetches unpinned binaries itself), into the tool's environment.
   2. Preferred language, with the fallback rule explained.
   3. Model (default `Systran/faster-whisper-large-v3`) and compute type,
      then downloads it to the Hugging Face cache.
@@ -213,10 +215,12 @@ running is never interrupted. Clip request timeout 120 s → 504.
 - **Packaging:** `faster-whisper` and `av<19` are package dependencies. The
   PyPI name `transcribe` is likely taken, so the distribution is
   `transcribe-service` (command still `transcribe`); until it is published,
-  install from the git URL or a checkout. For a GPU, `setup` prints the
+  install from the git URL or a checkout. For AMD, `setup` prints the
   CTranslate2 release page, takes the path of the wheel the user downloaded,
-  and installs it into the tool environment with `uv tool install --with`;
-  it then runs a one-second test transcription to prove the build loads.
+  and reinstalls from the original install source (the PEP 610
+  `direct_url.json`: the same git commit, the same local path, or PyPI) with
+  `uv tool install --reinstall <source> --with <wheel>`. For every device it
+  then runs a one-second test transcription to prove the build loads.
 - **Eyeball:** keeps its own 10 MB clip cap and a 120 s request timeout.
   It probes `<url>/healthz` at start and after a failed request; the voice
   status the dashboard and phone already read reports "transcribe not

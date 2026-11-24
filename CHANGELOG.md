@@ -12,7 +12,7 @@ All notable changes to this project are documented here. The format follows
 - Live transcription over a WebSocket, with partial text that settles into final text.
 - A preferred language with an automatic English fallback, decided per clip and per sentence.
 - Runs on CPU, NVIDIA and AMD graphics cards.
-- A guided setup that picks the device, installs the GPU build, downloads the model and tests it.
+- A guided setup that picks the device, installs the AMD (ROCm) build when needed, downloads the model and tests it.
 - A separate token for each app, which can be listed and revoked.
 - HTTPS for use over a tailnet, either behind Tailscale or with your own certificate.
 - An optional systemd user service.

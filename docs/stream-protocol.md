@@ -55,7 +55,7 @@ when it fills, the oldest unconfirmed words are committed.
 ```python
 import asyncio
 import json
-import websockets  # pip install websockets
+import websockets  # pip install "websockets>=14" (for additional_headers)
 
 URL = "wss://my-box.example.ts.net/v1/stream"
 TOKEN = "<the app's token>"

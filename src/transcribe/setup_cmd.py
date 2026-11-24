@@ -1,15 +1,23 @@
 """Interactive first-time setup and model download."""
 from __future__ import annotations
 
+import json
 import shutil
+import subprocess
 import sys
 from dataclasses import replace
+from importlib import metadata
 from pathlib import Path
 from typing import Callable
+from urllib.parse import unquote, urlparse
 
 from transcribe.config import Settings, load_settings, save_settings
 
 CT2_RELEASES = "https://github.com/OpenNMT/CTranslate2/releases"
+DIST = "transcribe-service"
+UV_DOCS = "https://docs.astral.sh/uv/"
+NVIDIA_LIBS = ("NVIDIA needs the CUDA 12 cuBLAS library and cuDNN 9 installed on the system "
+               "(see https://github.com/SYSTRAN/faster-whisper#gpu).")
 LANGUAGES = ("it", "en", "es", "fr", "de", "pt")
 DEVICES = ("cpu", "nvidia", "amd")
 
@@ -23,17 +31,33 @@ def detect_gpu() -> str:
 
 
 def capture_output(cmd: list[str]) -> str:
-    import subprocess
-
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
 
 
-def _checkout() -> Path | None:
-    root = Path(__file__).resolve().parents[2]
-    pyproject = root / "pyproject.toml"
-    if pyproject.is_file() and 'name = "transcribe-service"' in pyproject.read_text():
-        return root
-    return None
+def source_from_direct_url(text: str | None) -> str:
+    """What to hand `uv tool install` to reinstall this same code, from the
+    install's PEP 610 ``direct_url.json`` (absent: installed from PyPI)."""
+    if not text:
+        return DIST
+    info = json.loads(text)
+    url = info.get("url", "")
+    vcs = info.get("vcs_info")
+    if vcs:
+        prefix = f"{vcs.get('vcs', 'git')}+"
+        url = url if url.startswith(prefix) else prefix + url
+        commit = vcs.get("commit_id")
+        return f"{url}@{commit}" if commit else url
+    if url.startswith("file://"):
+        return unquote(urlparse(url).path)  # a local directory, wheel or sdist
+    return url or DIST
+
+
+def install_source() -> str:
+    try:
+        text = metadata.distribution(DIST).read_text("direct_url.json")
+    except metadata.PackageNotFoundError:
+        text = None
+    return source_from_direct_url(text)
 
 
 def _executable() -> str:
@@ -73,7 +97,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
               runner: Callable[[list[str]], int], downloader: Callable[[str], Path],
               tester: Callable[[Settings], str], *,
               detect_gpu: Callable[[], str] = detect_gpu,
-              capture: Callable[[list[str]], str] = capture_output) -> int:
+              capture: Callable[[list[str]], str] = capture_output,
+              source: Callable[[], str] = install_source) -> int:
     settings = load_settings()
     executable = _executable()
     installed_bin: str | None = None
@@ -81,18 +106,29 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
     device = _choose(ask, "Device (cpu, nvidia, amd)", detect_gpu(), lambda a: a in DEVICES)
     if device == "cpu":
         settings = replace(settings, device="cpu", compute_type="int8")
+    elif device == "nvidia":
+        # the standard CTranslate2 wheel is already a CUDA build
+        say(NVIDIA_LIBS + " The self-test below checks them.")
+        settings = replace(settings, device="cuda", compute_type="float16")
     else:
-        say(f"A GPU build of CTranslate2 is needed. Download the wheel for your system "
-            f"from {CT2_RELEASES} ({'ROCm' if device == 'amd' else 'CUDA'} build, "
-            f"matching your Python version).")
+        say(f"AMD needs a ROCm build of CTranslate2. Download the wheel for your system "
+            f"from {CT2_RELEASES} (ROCm build, matching your Python version).")
         wheel = _ask_wheel(ask, say)
-        target = str(_checkout() or "transcribe-service")
-        if runner(["uv", "tool", "install", "--reinstall", target, "--with", wheel]) != 0:
+        try:
+            rc = runner(["uv", "tool", "install", "--reinstall", source(), "--with", wheel])
+        except FileNotFoundError:
+            say(f"`uv` was not found. Install it ({UV_DOCS}) and run setup again.")
+            return 1
+        if rc != 0:
             say("Installing the GPU build failed.")
             return 1
         settings = replace(settings, device="cuda", compute_type="float16")
         # the install lives in uv's tool environment; test and run that binary
-        bin_dir = capture(["uv", "tool", "dir", "--bin"]).strip()
+        try:
+            bin_dir = capture(["uv", "tool", "dir", "--bin"]).strip()
+        except (OSError, subprocess.CalledProcessError) as e:
+            say(f"Could not find uv's tool directory (`uv tool dir --bin`: {e}).")
+            return 1
         installed_bin = executable = str(Path(bin_dir) / "transcribe")
 
     say(f"Preferred language: one of {', '.join(LANGUAGES)}, or any ISO-639-1 code.")
@@ -108,7 +144,11 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
     settings = replace(settings, model=model, compute_type=compute)
 
     say(f"Downloading {model} ...")
-    downloader(model)
+    try:
+        _download(model, downloader)
+    except DownloadFailed as e:
+        say(str(e))
+        return 1
     save_settings(settings)
 
     say("Testing the build with a short transcription ...")
@@ -121,6 +161,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             tester(settings)
         except Exception as e:  # any load/decode failure means the build is unusable
             say(f"Test transcription failed: {e}")
+            if device == "nvidia":
+                say(NVIDIA_LIBS)
             return 1
     say("Test transcription succeeded.")
 
@@ -132,8 +174,23 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
     return 0
 
 
+class DownloadFailed(Exception):
+    pass
+
+
+def _download(model: str, downloader: Callable[[str], Path]) -> Path:
+    try:
+        return downloader(model)
+    except Exception as e:  # offline, unknown model id, a local path, ...
+        raise DownloadFailed(f"Downloading {model} failed: {type(e).__name__}: {e}") from None
+
+
 def run_download(model: str, downloader: Callable[[str], Path]) -> int:
-    path = downloader(model)
+    try:
+        path = _download(model, downloader)
+    except DownloadFailed as e:
+        print(e)
+        return 1
     print(f"{model} downloaded to {path}")
     return 0
 

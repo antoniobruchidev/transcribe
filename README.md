@@ -37,11 +37,18 @@ The walkthrough asks for:
 1. **Device.** It defaults to what it detects: `amd` when `rocm-smi` or
    `/dev/kfd` exists, `nvidia` when `nvidia-smi` exists, otherwise `cpu`.
    CPU runs the model as `int8`.
-2. **GPU wheel.** For `nvidia` or `amd` you need a GPU build of CTranslate2.
-   Download the wheel for your system and Python version from
-   <https://github.com/OpenNMT/CTranslate2/releases> (a ROCm build for AMD, a
-   CUDA build for NVIDIA) and give setup its path. Setup reinstalls the tool
-   with that wheel and uses `cuda` / `float16`.
+2. **GPU libraries.** Both GPUs run as `cuda` / `float16`.
+   - **NVIDIA:** nothing to download. The standard CTranslate2 install is
+     already a CUDA build, but it needs the CUDA 12 cuBLAS library and cuDNN 9
+     on the system (see faster-whisper's
+     [GPU notes](https://github.com/SYSTRAN/faster-whisper#gpu)). The
+     self-test in step 5 checks that they load.
+   - **AMD:** you need a ROCm build of CTranslate2. Download the wheel for your
+     system and Python version from
+     <https://github.com/OpenNMT/CTranslate2/releases> and give setup its path.
+     Setup reinstalls the tool with that wheel (`uv tool install --reinstall
+     ... --with <wheel>`), from the same source you installed it from: the
+     same git commit, the same checkout directory, or PyPI.
 3. **Preferred language.** Any two-letter code; `it`, `en`, `es`, `fr`, `de` and
    `pt` are suggested. The rule: a clip recognised as the preferred language is
    transcribed in it; a clip recognised as anything else is transcribed again in
@@ -50,8 +57,9 @@ The walkthrough asks for:
 4. **Model and compute type.** Defaults: `Systran/faster-whisper-large-v3`,
    `int8` on CPU, `float16` on GPU.
 5. It downloads the model, saves `~/.config/transcribe/config.json`, then runs
-   a **self-test** in the installed environment, so a wheel that cannot load
-   the model on your GPU is caught here and not on the first request.
+   a **self-test** in the installed environment, so a build or a missing
+   library that cannot load the model on your GPU is caught here and not on
+   the first request.
 6. It offers to write a systemd user unit (see below).
 
 `transcribe download [model]` fetches a model on its own. `serve` runs fully
@@ -79,7 +87,9 @@ transcribe serve        # 127.0.0.1:7390
 
 `GET /healthz` reports `{"ok": true, "model": ..., "loaded": ...}`; the model
 loads in the background, and until it is loaded clips get 503 and streams are
-closed with 1013. Flags: `--host`, `--port`, `--tls-cert`, `--tls-key`.
+closed with 1013. If the model fails to load it reports
+`{"ok": false, "model": ..., "loaded": false, "error": "<what went wrong>"}`
+and the service exits. Flags: `--host`, `--port`, `--tls-cert`, `--tls-key`.
 
 ### Use it from other machines on a tailnet
 
@@ -142,7 +152,8 @@ with open("clip.wav", "rb") as f:
 ## Live streaming
 
 Send raw PCM over `/v1/stream` and get partial and final text back. See
-[docs/stream-protocol.md](docs/stream-protocol.md).
+[docs/stream-protocol.md](docs/stream-protocol.md); its Python client snippet
+needs `websockets>=14`.
 
 ## Limits
 
