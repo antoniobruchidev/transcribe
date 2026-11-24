@@ -37,10 +37,24 @@ def _setup(args: argparse.Namespace) -> int:
 
     from huggingface_hub import snapshot_download
 
-    from transcribe.setup_cmd import real_tester, run_setup
+    from transcribe.setup_cmd import capture_output, real_tester, run_setup
 
     return run_setup(input, print, lambda cmd: subprocess.run(cmd).returncode,
-                     lambda model: Path(snapshot_download(model)), real_tester)
+                     lambda model: Path(snapshot_download(model)), real_tester,
+                     capture=capture_output)
+
+
+def _selftest(args: argparse.Namespace) -> int:
+    from transcribe.config import load_settings
+    from transcribe.setup_cmd import real_tester
+
+    try:
+        real_tester(load_settings())
+    except Exception as e:
+        print(f"{type(e).__name__}: {e}")
+        return 1
+    print("OK")
+    return 0
 
 
 def _download(args: argparse.Namespace) -> int:
@@ -76,11 +90,12 @@ def _token(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="transcribe", description="Whisper speech-to-text service")
-    sub = parser.add_subparsers(dest="command", required=True)
-    for name, help_text in COMMANDS.items():
+    sub = parser.add_subparsers(dest="command", required=True, metavar="command")
+    for name, help_text in {**COMMANDS, "selftest": argparse.SUPPRESS}.items():
         p = sub.add_parser(name, help=help_text)
         p.set_defaults(func={"token": _token, "serve": _serve, "setup": _setup,
-                                     "download": _download}.get(name, _not_implemented))
+                                     "download": _download,
+                                     "selftest": _selftest}.get(name, _not_implemented))
         if name == "serve":
             p.add_argument("--host")
             p.add_argument("--port", type=int)
