@@ -18,6 +18,19 @@ def _not_implemented(args: argparse.Namespace) -> int:
     return 1
 
 
+def _serve(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
+    from transcribe.config import load_settings
+    from transcribe.serve import serve
+
+    overrides = {k: v for k, v in (("host", args.host), ("port", args.port),
+                                   ("tls_cert", args.tls_cert), ("tls_key", args.tls_key))
+                 if v is not None}
+    serve(replace(load_settings(), **overrides))
+    return 0
+
+
 def _token(args: argparse.Namespace) -> int:
     if args.action != "list" and not args.app:
         print(f"usage: transcribe token {args.action} <app>")
@@ -44,7 +57,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name, help_text in COMMANDS.items():
         p = sub.add_parser(name, help=help_text)
-        p.set_defaults(func=_token if name == "token" else _not_implemented)
+        p.set_defaults(func={"token": _token, "serve": _serve}.get(name, _not_implemented))
+        if name == "serve":
+            p.add_argument("--host")
+            p.add_argument("--port", type=int)
+            p.add_argument("--tls-cert")
+            p.add_argument("--tls-key")
         if name == "token":
             p.add_argument("action", choices=["add", "list", "revoke"])
             p.add_argument("app", nargs="?")
