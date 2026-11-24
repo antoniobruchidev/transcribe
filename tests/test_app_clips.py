@@ -163,3 +163,19 @@ def test_logs_never_contain_text(env, caplog):
         assert post(client, headers).status_code == 200
     assert "route=/v1/audio/transcriptions" in caplog.text and "app=tester" in caplog.text
     assert TEXT not in caplog.text
+
+
+def test_large_clip_never_rolls_to_disk(env, monkeypatch):
+    client, headers, *_ = env
+    rolled = []
+    real = appmod.MultiPartParser.parse
+
+    async def spy(self):
+        form = await real(self)
+        rolled.append(form["file"].file._rolled)
+        return form
+
+    monkeypatch.setattr(appmod.MultiPartParser, "parse", spy)
+    r = post(client, headers, data=b"x" * (2 * 1024 * 1024))  # > 1 MB, < cap
+    assert r.status_code == 400  # not decodable, but it was parsed
+    assert rolled == [False]

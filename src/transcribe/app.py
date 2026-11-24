@@ -86,6 +86,11 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
             e.status_code, "not_found" if e.status_code == 404 else "http_error",
             str(e.detail), "invalid_request_error"))
 
+    @app.exception_handler(Exception)
+    async def _unhandled(request: Request, e: Exception):
+        log.error("unhandled error", exc_info=(type(e), e, e.__traceback__))
+        return _error_response(ApiError(500, "server_error", "Internal server error."))
+
     @app.middleware("http")
     async def _log(request: Request, call_next):
         started = time.monotonic()
@@ -154,7 +159,9 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
         if not ctype.lower().startswith("multipart/form-data"):
             raise bad_request("invalid_request_error", "Expected multipart/form-data.")
         try:
-            form = await MultiPartParser(request.headers, counted_stream(request)).parse()
+            parser = MultiPartParser(request.headers, counted_stream(request))
+            parser.spool_max_size = MAX_CLIP_BYTES + 1  # audio never rolls to disk
+            form = await parser.parse()
         except ApiError:
             raise
         except Exception:
@@ -174,7 +181,7 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
             if language is not None and (not isinstance(language, str)
                                          or not LANGUAGE.fullmatch(language)):
                 raise bad_request("invalid_request_error",
-                                  "language must be an ISO-639-1 code such as 'en'.")
+                                  "language must be a 2-3 letter language code such as 'en'.")
             prompt = form.get("prompt") or None
             if prompt is not None and not isinstance(prompt, str):
                 raise bad_request("invalid_request_error", "prompt must be text.")
