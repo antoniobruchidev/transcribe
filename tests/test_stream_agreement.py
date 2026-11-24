@@ -294,3 +294,124 @@ def test_flush_without_new_audio_finalises_the_partial():
     step(s, engine)
     assert s.flush(engine) == [{"final": "one two"}]
     assert len(engine.decode_calls) == 1
+
+
+# -- the committed edge (final review C2, I1, I6) -----------------------------
+
+class Speech:
+    """A fake Whisper that hears scripted words (text, start, end) in absolute
+    stream time, the way large-v3 did in the review's replay:
+
+    - it hears a word only once all of it is in the buffer;
+    - it reports a sentence-final word's end ``early`` seconds before its
+      audio really ends;
+    - a word whose onset was cut away but whose tail (over ``tail`` s) is
+      still in the buffer is heard again as the whole word, mid-sentence,
+      stretched from the buffer's start.
+    """
+
+    def __init__(self, s: StreamState, words, early=0.12, tail=0.05):
+        self.s, self.words, self.early, self.tail = s, words, early, tail
+
+    def __call__(self, audio, language, prompt):
+        off = self.s.buffer_start
+        end = off + len(audio) / SR
+        heard = []
+        for text, a, b in self.words:
+            if b > end or b - max(a, off) <= self.tail:
+                continue
+            if a < off:  # only the tail is left
+                heard.append((text.rstrip(".?!") + ",", off, b + 0.25))
+            else:
+                final = text.endswith((".", "?", "!"))
+                heard.append((text, a, b - self.early if final else b))
+        return result_of(heard, off)
+
+
+def run_speech(words, seconds: int):
+    s = state()
+    engine = FakeEngine(Speech(s, words))
+    events = []
+    for _ in range(seconds):
+        events += step(s, engine)
+    s.feed(pcm(0.5))  # the client's trailing silence, then end
+    events += s.flush(engine)
+    return finals(events)
+
+
+def test_sentence_end_is_not_heard_again_after_the_cut():
+    # "left." really ends at 0.98 s but is reported ending at 0.86 s; a cut
+    # there left its tail to be heard as "left," at the next window's start.
+    words = [("Front,", 0.2, 0.6), ("left.", 0.6, 0.98),
+             ("Front,", 1.5, 1.9), ("right.", 1.9, 2.3)]
+    assert " ".join(run_speech(words, 5)) == "Front, left. Front, right."
+
+
+def test_flush_does_not_finalise_a_word_tail():
+    words = [("Ciao", 0.2, 0.6), ("a", 0.6, 0.7), ("tutti.", 0.7, 1.4)]
+    assert " ".join(run_speech(words, 3)) == "Ciao a tutti."
+
+
+def test_cut_is_padded_short_of_the_next_word():
+    s = state()
+    engine = scripted(s, [[("Ciao.", 0.0, 0.5), ("Allora", 1.5, 1.9)]] * 2)
+    step(s, engine)
+    step(s, engine)
+    assert s.buffer_start == 0.8  # 0.3 s past the reported end
+    s = state()
+    engine = scripted(s, [[("Ciao.", 0.0, 0.5), ("Allora", 0.7, 0.9)]] * 2)
+    step(s, engine)
+    step(s, engine)
+    assert round(s.buffer_start, 3) == 0.65  # 0.05 s before the next word
+
+
+def test_cut_at_the_next_word_when_the_sentence_end_is_stretched():
+    s = state()
+    engine = scripted(s, [[("Ciao.", 0.0, 0.6), ("Allora", 0.5, 0.9)]] * 2)
+    step(s, engine)
+    step(s, engine)
+    assert s.buffer_start == 0.5
+
+
+def test_short_word_after_a_stretched_word_is_kept():
+    passes = [
+        [("compro", 0.0, 0.4), ("pane", 0.4, 1.0)],  # "pane" stretched over "e"
+        [("compro", 0.0, 0.4), ("pane", 0.4, 1.0)],
+        [("compro", 0.0, 0.4), ("pane", 0.4, 0.85), ("e", 0.85, 0.95), ("vino", 1.1, 1.6)],
+        [("compro", 0.0, 0.4), ("pane", 0.4, 0.85), ("e", 0.85, 0.95), ("vino", 1.1, 1.6)],
+    ]
+    s = state()
+    engine = scripted(s, passes)
+    events = []
+    for _ in passes:
+        events += step(s, engine)
+    assert finals(events) == ["compro pane", "e vino"]
+
+
+def test_real_repetition_survives_timestamp_jitter():
+    passes = [
+        [("no", 0.0, 0.3)],
+        [("no", 0.0, 0.3), ("no", 0.3, 0.6)],
+        [("no", 0.0, 0.28), ("no", 0.27, 0.6), ("grazie", 0.6, 1.1)],  # jitter
+        [("no", 0.0, 0.28), ("no", 0.27, 0.6), ("grazie", 0.6, 1.1)],
+    ]
+    s = state()
+    engine = scripted(s, passes)
+    events = []
+    for _ in passes:
+        events += step(s, engine)
+    assert finals(events) == ["no", "no", "grazie"]
+
+
+def test_respelled_and_retimed_number_is_not_repeated():
+    t = {"it": (0.0, 0.3), "costs": (0.3, 0.7), "25": (0.7, 1.2), "twenty": (0.7, 0.95),
+         "five": (0.95, 1.35), "euro": (1.35, 1.7), "ok": (1.7, 2.0)}
+    s = state()
+    engine = scripted(s, [timed(t, x) for x in [
+        "it costs 25", "it costs 25 euro", "it costs twenty five euro",
+        "it costs twenty five euro ok", "it costs twenty five euro ok"]])
+    events = []
+    for _ in range(4):
+        events += step(s, engine)
+    events += s.flush(engine)
+    assert finals(events) == ["it costs 25", "euro", "ok"]

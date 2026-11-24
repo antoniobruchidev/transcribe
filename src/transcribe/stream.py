@@ -4,15 +4,15 @@ StreamState is pure (no asyncio): feed it PCM, run a pass about once a second,
 and it returns ``{"partial": ...}`` / ``{"final": ...}`` events.
 
 Each pass decodes the buffer with word timestamps; words are kept in absolute
-stream time. Words that end by the last committed word's end (plus a small
-tolerance) are dropped, as is a 1-5 word re-decode of the last committed words
-that still overlaps it (as whisper_streaming does). A word of the remainder
-becomes final when the previous pass agrees on it (compared case-folded with
-punctuation stripped; the final carries the newer pass's text).
+stream time. The pass's leading words that re-decode committed words are
+dropped (see ``_fresh``). A word of the remainder becomes final when the
+previous pass agrees on it (compared case-folded with punctuation stripped;
+the final carries the newer pass's text).
 
-After a committed sentence end (``.``, ``?``, ``!``) the buffer is cut right
-after that word and the next sentence chooses its language again; so does an
-overflow commit, which keeps the buffer within ``max_buffer_s``.
+After a committed sentence end (``.``, ``?``, ``!``) the buffer is cut a little
+after that word (Whisper ends sentence-final words early; see ``_cut_after``)
+and the next sentence chooses its language again; so does an overflow commit,
+which keeps the buffer within ``max_buffer_s``.
 """
 from __future__ import annotations
 
@@ -32,8 +32,9 @@ from transcribe.languages import choose
 
 SAMPLE_RATE = 16000
 PASS_EVERY = SAMPLE_RATE  # samples of new audio between passes
-TOLERANCE = 0.1  # seconds of slack on re-decoded word end times
-OVERLAP_WORDS = 5
+MARGIN = 0.1  # seconds of timestamp jitter between passes
+CUT_PAD = 0.3  # most audio kept past a sentence-final word's reported end
+CUT_GAP = 0.05  # least room left before the next word when padding a cut
 LANGUAGE = re.compile(r"[a-z]{2,3}")
 _CLOSERS = "\"'»”’)]"
 
@@ -51,6 +52,10 @@ def _norm(word: str) -> str:
 
 def _ends_sentence(word: str) -> bool:
     return word.rstrip(_CLOSERS).endswith((".", "?", "!"))
+
+
+def _overlap(a: _Word, b: _Word) -> float:
+    return min(a.end, b.end) - max(a.start, b.start)
 
 
 def _join(words: list[_Word]) -> str:
@@ -71,8 +76,7 @@ class StreamState:
         self._new = 0  # samples fed since the last pass
         self._language: str | None = None  # held for the current sentence
         self._decoded_in: str | None = None  # language of the last decode
-        self._last_end = 0.0  # end of the last committed word
-        self._recent: list[str] = []  # last committed words, for overlap removal
+        self._committed: list[_Word] = []  # committed words still near the buffer
         self._prev: list[_Word] = []  # last pass's unconfirmed words
         self._partial = ""
         self._queued: list[dict] = []  # events produced by feed()
@@ -151,22 +155,58 @@ class StreamState:
         self._decoded_in = language
         words = [_Word(w.text.strip(), self._offset + w.start, self._offset + w.end)
                  for seg in result.segments for w in seg.words if w.text.strip()]
-        fresh = [w for w in words if w.end > self._last_end + TOLERANCE]
-        if fresh and fresh[0].start < self._last_end:
-            for n in range(min(len(fresh), len(self._recent), OVERLAP_WORDS), 0, -1):
-                if ([_norm(w.text) for w in fresh[:n]]
-                        == [_norm(t) for t in self._recent[-n:]]):
-                    return fresh[n:]
-        return fresh
+        return self._fresh(words)
+
+    def _fresh(self, words: list[_Word]) -> list[_Word]:
+        """Drop the leading words that re-decode committed ones.
+
+        A word lines up with the committed word it overlaps most. It is a
+        re-decode when its text matches that word and it starts more than
+        ``MARGIN`` before that word's end (so a real repetition, "no no",
+        survives timestamp jitter); when it starts before that word's middle,
+        whatever its text (a re-spelling: "25" heard again as "twenty five",
+        whose later parts are dropped too while they start inside it); or
+        when it overlaps nothing and ends before the last committed word
+        starts. The first other word and everything after it are fresh.
+        """
+        if not self._committed:
+            return words
+        last = self._committed[-1]
+        respelled: _Word | None = None
+        for i, w in enumerate(words):
+            c = max(self._committed, key=lambda c: _overlap(w, c))
+            if _overlap(w, c) <= 0:
+                if w.end <= last.start:
+                    continue
+                return words[i:]
+            if _norm(w.text) == _norm(c.text) and w.start < c.end - MARGIN:
+                continue
+            if w.start < (c.start + c.end) / 2 or (c is respelled and w.start < c.end - MARGIN):
+                respelled = c
+                continue
+            return words[i:]
+        return []
 
     def _commit(self, words: list[_Word], events: list[dict]) -> None:
         events.append({"final": _join(words)})
-        self._last_end = max(self._last_end, words[-1].end)
-        self._recent = (self._recent + [w.text for w in words])[-OVERLAP_WORDS:]
-        ends = [w for w in words if _ends_sentence(w.text)]
+        self._committed += words
+        ends = [i for i, w in enumerate(words) if _ends_sentence(w.text)]
         if ends:
-            self._cut(ends[-1].end)
+            self._cut(self._cut_after(words[ends[-1]], words[ends[-1] + 1:] + self._prev))
             self._next_sentence()
+        self._committed = ([w for w in self._committed if w.end > self._offset]
+                           or self._committed[-1:])
+
+    def _cut_after(self, word: _Word, following: list[_Word]) -> float:
+        """Where to cut after a sentence-final word. Whisper reports its end
+        early, and a cut there leaves its tail to be heard again as the whole
+        word, so pad the cut by up to ``CUT_PAD``, stopping ``CUT_GAP`` short
+        of the next word (or the buffer's end). A next word that starts before
+        the reported end means the end is stretched: cut at that start."""
+        nxt = following[0].start if following else self._offset + self.buffer_seconds
+        if nxt < word.end:
+            return max(nxt, word.start)
+        return max(word.end, min(word.end + CUT_PAD, nxt - CUT_GAP))
 
     def _next_sentence(self) -> None:
         if not self.forced:
