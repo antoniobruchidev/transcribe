@@ -1,0 +1,160 @@
+# transcribe
+
+A small Whisper speech-to-text service. It loads one model per computer and
+shares it between every app that needs transcription, so five apps do not mean
+five copies of a multi-gigabyte model in memory.
+
+- OpenAI-compatible clip endpoint: `POST /v1/audio/transcriptions`
+- Live streaming over a WebSocket with partial and final text: see
+  [docs/stream-protocol.md](docs/stream-protocol.md)
+- One token per app, TLS for use over a tailnet, optional systemd user unit
+- Runs on CPU, NVIDIA (CUDA) or AMD (ROCm) through faster-whisper
+
+Audio and transcripts are never logged or written to disk. Logs name the app,
+the route, the duration and the status, nothing else.
+
+## Install
+
+```sh
+uv tool install git+https://github.com/antoniobruchidev/transcribe
+```
+
+or from a checkout:
+
+```sh
+git clone https://github.com/antoniobruchidev/transcribe
+uv tool install ./transcribe
+```
+
+## Setup
+
+```sh
+transcribe setup
+```
+
+The walkthrough asks for:
+
+1. **Device.** It defaults to what it detects: `amd` when `rocm-smi` or
+   `/dev/kfd` exists, `nvidia` when `nvidia-smi` exists, otherwise `cpu`.
+   CPU runs the model as `int8`.
+2. **GPU wheel.** For `nvidia` or `amd` you need a GPU build of CTranslate2.
+   Download the wheel for your system and Python version from
+   <https://github.com/OpenNMT/CTranslate2/releases> (a ROCm build for AMD, a
+   CUDA build for NVIDIA) and give setup its path. Setup reinstalls the tool
+   with that wheel and uses `cuda` / `float16`.
+3. **Preferred language.** Any two-letter code; `it`, `en`, `es`, `fr`, `de` and
+   `pt` are suggested. The rule: a clip recognised as the preferred language is
+   transcribed in it; a clip recognised as anything else is transcribed again in
+   English (the fallback language). Streams apply the same rule to each
+   sentence. With no preferred language the detected language is used.
+4. **Model and compute type.** Defaults: `Systran/faster-whisper-large-v3`,
+   `int8` on CPU, `float16` on GPU.
+5. It downloads the model, saves `~/.config/transcribe/config.json`, then runs
+   a **self-test** in the installed environment, so a wheel that cannot load
+   the model on your GPU is caught here and not on the first request.
+6. It offers to write a systemd user unit (see below).
+
+`transcribe download [model]` fetches a model on its own. `serve` runs fully
+offline and refuses to start when the model is missing, naming this command.
+
+## Tokens
+
+Every route except `GET /healthz` needs a token. Create one per app:
+
+```sh
+transcribe token add my-app      # prints the token once
+transcribe token list
+transcribe token revoke my-app
+```
+
+Tokens are stored as SHA-256 hashes in `~/.config/transcribe/tokens.json`
+(mode 0600). Send one as `Authorization: Bearer <token>`. Set
+`TRANSCRIBE_CONFIG_DIR` to keep the config somewhere else.
+
+## Run
+
+```sh
+transcribe serve        # 127.0.0.1:7390
+```
+
+`GET /healthz` reports `{"ok": true, "model": ..., "loaded": ...}`; the model
+loads in the background, and until it is loaded clips get 503 and streams are
+closed with 1013. Flags: `--host`, `--port`, `--tls-cert`, `--tls-key`.
+
+### Use it from other machines on a tailnet
+
+Recommended: keep the service on `127.0.0.1:7390` and let Tailscale provide
+HTTPS in front of it.
+
+```sh
+tailscale serve --bg http://127.0.0.1:7390
+```
+
+Clients then use `https://my-box.example.ts.net/v1/...` and
+`wss://my-box.example.ts.net/v1/stream`.
+
+Alternative: terminate TLS in the service itself.
+
+```sh
+tailscale cert my-box.example.ts.net
+transcribe serve --host 0.0.0.0 --tls-cert my-box.example.ts.net.crt \
+  --tls-key my-box.example.ts.net.key
+```
+
+Binding anything other than loopback without both `--tls-cert` and
+`--tls-key` is refused at start.
+
+### systemd
+
+`transcribe setup` can write `~/.config/systemd/user/transcribe.service`. Start
+it with:
+
+```sh
+systemctl --user enable --now transcribe
+```
+
+## Transcribe a clip
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" \
+  -F file=@clip.wav \
+  http://127.0.0.1:7390/v1/audio/transcriptions
+```
+
+Form fields: `file` (required; anything ffmpeg-class decoders handle),
+`response_format` (`json` default, `text`, `verbose_json`), `language` (a
+2-3 letter code; skips detection), `prompt` (text to steer the decoder).
+No speech gives an empty `text`, not an error. Errors use OpenAI's shape,
+`{"error": {"message", "type", "code"}}`.
+
+With the OpenAI Python client:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:7390/v1", api_key="<the app's token>")
+with open("clip.wav", "rb") as f:
+    print(client.audio.transcriptions.create(model="whisper-1", file=f).text)
+```
+
+`GET /v1/models` lists the loaded model.
+
+## Live streaming
+
+Send raw PCM over `/v1/stream` and get partial and final text back. See
+[docs/stream-protocol.md](docs/stream-protocol.md).
+
+## Limits
+
+| Limit | Value | When exceeded |
+| --- | --- | --- |
+| Clip size | 25 MB | 413 |
+| Clip time (queue wait plus run) | 120 s | 504 |
+| Clips waiting | 8 | 503 with `Retry-After: 5` |
+| Open streams | 8 | closed with 1013 |
+| Stream idle (no audio) | 60 s | flushed, then closed with 1000 |
+| Stream audio buffer | 30 s | oldest words are committed and cut |
+
+## Licence
+
+MIT.

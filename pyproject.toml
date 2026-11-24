@@ -6,7 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "transcribe-service"
 version = "0.1.0"
 description = "Standalone Whisper speech-to-text service"
-license = { text = "MIT" }
+license = "MIT"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

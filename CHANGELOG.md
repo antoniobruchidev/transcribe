@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- One Whisper model per computer, shared by every app that needs speech-to-text.
+- Transcribe an audio clip with an OpenAI-compatible endpoint, as JSON, plain text or with segments.
+- Live transcription over a WebSocket, with partial text that settles into final text.
+- A preferred language with an automatic English fallback, decided per clip and per sentence.
+- Runs on CPU, NVIDIA and AMD graphics cards.
+- A guided setup that picks the device, installs the GPU build, downloads the model and tests it.
+- A separate token for each app, which can be listed and revoked.
+- HTTPS for use over a tailnet, either behind Tailscale or with your own certificate.
+- An optional systemd user service.
+- Limits on clip size, waiting time, queued clips and open streams, so one app cannot starve the rest.
