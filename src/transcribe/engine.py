@@ -75,35 +75,6 @@ class FasterWhisperEngine:
         language, _prob, _all = self._model.detect_language(audio, vad_filter=True)
         return language or ""
 
-    def decode(self, audio: np.ndarray, language: str, prompt: str | None) -> Result: ...
-
-
-def decode_audio(data: bytes) -> np.ndarray:
-    from faster_whisper import decode_audio as _decode
-
-    try:
-        audio = _decode(io.BytesIO(data), sampling_rate=16000)
-    except Exception as exc:
-        raise InvalidAudio("could not decode audio") from exc
-    if audio.size == 0:
-        raise InvalidAudio("no audio in input")
-    return audio
-
-
-class FasterWhisperEngine:
-    def __init__(self, model: str, device: str, compute_type: str):
-        from faster_whisper import WhisperModel
-
-        self._model = WhisperModel(model, device=device, compute_type=compute_type)
-
-    def detect(self, audio: np.ndarray) -> str:
-        try:
-            language, _prob, _all = self._model.detect_language(audio, vad_filter=True)
-        except ValueError:
-            # VAD kept no speech: np.concatenate of zero chunks.
-            return ""
-        return language or ""
-
     def decode(self, audio: np.ndarray, language: str, prompt: str | None) -> Result:
         segments, info = self._model.transcribe(
             audio,
