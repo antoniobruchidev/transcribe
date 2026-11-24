@@ -160,24 +160,26 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
         except Exception:
             raise bad_request("invalid_request_error", "Malformed multipart body.")
 
-        upload = form.get("file")
-        if not isinstance(upload, UploadFile):
-            raise bad_request("invalid_request_error", "Missing required field: file.")
-        data = await upload.read()
-        await form.close()
+        try:
+            upload = form.get("file")
+            if not isinstance(upload, UploadFile):
+                raise bad_request("invalid_request_error", "Missing required field: file.")
+            data = await upload.read()
 
-        fmt = form.get("response_format") or "json"
-        if not isinstance(fmt, str) or fmt not in RESPONSE_FORMATS:
-            raise bad_request("invalid_request_error",
-                              "response_format must be one of: json, text, verbose_json.")
-        language = form.get("language") or None
-        if language is not None and (not isinstance(language, str)
-                                     or not LANGUAGE.fullmatch(language)):
-            raise bad_request("invalid_request_error",
-                              "language must be an ISO-639-1 code such as 'en'.")
-        prompt = form.get("prompt") or None
-        if prompt is not None and not isinstance(prompt, str):
-            raise bad_request("invalid_request_error", "prompt must be text.")
+            fmt = form.get("response_format") or "json"
+            if not isinstance(fmt, str) or fmt not in RESPONSE_FORMATS:
+                raise bad_request("invalid_request_error",
+                                  "response_format must be one of: json, text, verbose_json.")
+            language = form.get("language") or None
+            if language is not None and (not isinstance(language, str)
+                                         or not LANGUAGE.fullmatch(language)):
+                raise bad_request("invalid_request_error",
+                                  "language must be an ISO-639-1 code such as 'en'.")
+            prompt = form.get("prompt") or None
+            if prompt is not None and not isinstance(prompt, str):
+                raise bad_request("invalid_request_error", "prompt must be text.")
+        finally:
+            await form.close()
 
         try:
             audio = await asyncio.to_thread(decode_audio, data)
