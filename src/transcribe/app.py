@@ -1,4 +1,4 @@
-"""HTTP app: health, models and the OpenAI-compatible clip endpoint."""
+"""HTTP app: health, models, the OpenAI-compatible clip endpoint and live streams."""
 from __future__ import annotations
 
 import asyncio
@@ -8,16 +8,18 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartParser
 from starlette.datastructures import UploadFile
+from starlette.websockets import WebSocketDisconnect
 
 from transcribe.config import Settings
 from transcribe.engine import Engine, InvalidAudio, decode_audio
 from transcribe.languages import transcribe_clip
 from transcribe.scheduler import ClipTimeout, QueueFull, Scheduler
+from transcribe.stream import serve_stream
 from transcribe.tokens import TokenStore
 
 log = logging.getLogger("transcribe.http")
@@ -60,8 +62,10 @@ def app_name_for(tokens: TokenStore, token: str) -> str | None:
     return tokens.check(token) if token else None
 
 
-def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHolder) -> FastAPI:
+def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHolder, *,
+               stream_idle_s: float = 60.0, max_streams: int = 8) -> FastAPI:
     scheduler = Scheduler()
+    open_streams = 0
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -216,5 +220,50 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
                     "duration": result.duration, "text": result.text,
                     "segments": [asdict(s) for s in result.segments]}
         return {"text": result.text}
+
+    @app.websocket("/v1/stream")
+    async def stream(ws: WebSocket):
+        # One log line per stream; never the query string (it may hold the token).
+        nonlocal open_streams
+        started, name, code = time.monotonic(), "-", 1011
+        await ws.accept()
+        try:
+            token = (bearer_token(ws.headers.get("authorization"))
+                     or ws.query_params.get("token", ""))
+            try:
+                found = app_name_for(tokens, token)
+            except Exception:
+                log.error("token store failed")
+                await ws.close(code)  # still 1011
+                return
+            if found is None:
+                code = 1008
+                await ws.close(code)
+                return
+            name = found
+            engine = engine_holder.engine
+            if open_streams >= max_streams or engine is None:
+                code = 1013
+                await ws.close(code)
+                return
+            open_streams += 1
+            try:
+                code = await serve_stream(
+                    ws, engine, scheduler, preferred=settings.preferred_language,
+                    fallback=settings.fallback_language, idle_s=stream_idle_s)
+            finally:
+                open_streams -= 1
+        except WebSocketDisconnect as e:
+            code = e.code
+        except Exception as e:
+            log.error("stream failed: %s", type(e).__name__)
+            code = 1011
+            try:
+                await ws.close(code)
+            except Exception:
+                pass
+        finally:
+            log.info("app=%s route=/v1/stream seconds=%.3f code=%d",
+                     name, time.monotonic() - started, code)
 
     return app
