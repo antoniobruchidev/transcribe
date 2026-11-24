@@ -17,6 +17,14 @@ class InvalidAudio(Exception):
 
 
 @dataclass
+class Word:
+    start: float
+    end: float
+    text: str
+    probability: float
+
+
+@dataclass
 class Segment:
     id: int
     start: float
@@ -27,6 +35,7 @@ class Segment:
     compression_ratio: float
     temperature: float
     tokens: list[int] = field(default_factory=list)
+    words: list[Word] = field(default_factory=list)  # empty unless word_timestamps
 
 
 @dataclass
@@ -44,7 +53,8 @@ class Engine(Protocol):
         """Language code, or "" when there is no speech."""
         ...
 
-    def decode(self, audio: np.ndarray, language: str, prompt: str | None) -> Result: ...
+    def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
+               word_timestamps: bool = False) -> Result: ...
 
 
 def decode_audio(data: bytes) -> np.ndarray:
@@ -75,12 +85,14 @@ class FasterWhisperEngine:
         language, _prob, _all = self._model.detect_language(audio, vad_filter=True)
         return language or ""
 
-    def decode(self, audio: np.ndarray, language: str, prompt: str | None) -> Result:
+    def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
+               word_timestamps: bool = False) -> Result:
         segments, info = self._model.transcribe(
             audio,
             language=language,
             initial_prompt=prompt or None,
             vad_filter=True,
+            word_timestamps=word_timestamps,
         )
         out = [
             Segment(
@@ -93,6 +105,7 @@ class FasterWhisperEngine:
                 compression_ratio=s.compression_ratio,
                 temperature=s.temperature,
                 tokens=list(s.tokens),
+                words=[Word(w.start, w.end, w.word, w.probability) for w in s.words or ()],
             )
             for s in segments
         ]

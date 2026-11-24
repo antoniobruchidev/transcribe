@@ -51,6 +51,12 @@ def _error_response(e: ApiError) -> JSONResponse:
     return JSONResponse(body, status_code=e.status, headers=e.headers)
 
 
+def _segment_json(segment) -> dict:
+    out = asdict(segment)
+    out.pop("words")  # clips never ask for word timestamps
+    return out
+
+
 def bearer_token(authorization: str | None) -> str:
     if authorization and authorization[:7].lower() == "bearer ":
         return authorization[7:].strip()
@@ -218,7 +224,7 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
         if fmt == "verbose_json":
             return {"task": "transcribe", "language": result.language,
                     "duration": result.duration, "text": result.text,
-                    "segments": [asdict(s) for s in result.segments]}
+                    "segments": [_segment_json(s) for s in result.segments]}
         return {"text": result.text}
 
     @app.websocket("/v1/stream")

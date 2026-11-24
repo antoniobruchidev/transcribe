@@ -1,7 +1,11 @@
-"""StreamState: LocalAgreement-2 over a rolling buffer, language per sentence."""
+"""StreamState: LocalAgreement-2 over a rolling buffer, language per sentence.
+
+Scripted passes give word timings in absolute stream seconds; the fake engine
+shifts them to the buffer it is handed, like Whisper's buffer-relative times.
+"""
 import numpy as np
 
-from transcribe.engine import Result, Segment
+from transcribe.engine import Result, Segment, Word
 from transcribe.stream import StreamState
 from fakes import FakeEngine
 
@@ -12,21 +16,27 @@ def pcm(seconds: float, value: int = 1000) -> bytes:
     return np.full(int(seconds * SR), value, dtype="<i2").tobytes()
 
 
-def result(*segments) -> Result:
-    """segments: (text, start, end) tuples, times relative to the buffer."""
-    segs = [Segment(i, s, e, t, -0.1, 0.0, 1.0, 0.0, []) for i, (t, s, e) in enumerate(segments)]
-    return Result(" ".join(t for t, _, _ in segments), "", 0.0, segs)
+def say(text: str, start: float = 0.0, step: float = 0.5) -> list[tuple]:
+    return [(w, start + i * step, start + (i + 1) * step) for i, w in enumerate(text.split())]
 
 
-def scripted(passes, language="en") -> FakeEngine:
-    """One decode result per pass; a plain string is one segment over the audio."""
+def result_of(words: list[tuple], offset: float = 0.0) -> Result:
+    """One segment holding every word; (text, start, end) shifted by -offset."""
+    if not words:
+        return Result("", "", 0.0, [])
+    timed = [Word(a - offset, b - offset, f" {t}", 0.9) for t, a, b in words]
+    text = " ".join(t for t, _, _ in words)
+    seg = Segment(0, timed[0].start, timed[-1].end, text, -0.1, 0.0, 1.0, 0.0, [], timed)
+    return Result(text, "", 0.0, [seg])
+
+
+def scripted(s: StreamState, passes, language="en") -> FakeEngine:
+    """One pass per entry: text (spoken from 0 s, 0.5 s per word) or word tuples."""
     it = iter(passes)
 
     def decode(audio, lang, prompt):
         out = next(it)
-        if isinstance(out, str):
-            return result((out, 0.0, len(audio) / SR)) if out else result()
-        return out
+        return result_of(say(out) if isinstance(out, str) else out, s.buffer_start)
 
     return FakeEngine(decode, language=language)
 
@@ -48,17 +58,24 @@ def finals(events) -> list[str]:
     return [e["final"] for e in events if "final" in e]
 
 
-def test_words_confirmed_by_two_passes_become_final():
-    engine = scripted(["hello world", "hello world how"])
+def test_stream_passes_ask_for_word_timestamps():
     s = state()
+    engine = scripted(s, ["hi"])
+    step(s, engine)
+    assert engine.decode_calls[0].word_timestamps is True
+
+
+def test_words_confirmed_by_two_passes_become_final():
+    s = state()
+    engine = scripted(s, ["hello world", "hello world how"])
     assert step(s, engine) == [{"partial": "hello world"}]
     assert step(s, engine) == [{"final": "hello world"}, {"partial": "how"}]
 
 
 def test_final_never_repeats_or_changes():
-    engine = scripted(["Hello world", "hello, world foo", "Hello world foo bar",
-                       "Hello world foo bar"])
     s = state()
+    engine = scripted(s, ["Hello world", "hello, world foo", "Hello world foo bar",
+                          "Hello world foo bar"])
     events = []
     for _ in range(4):
         events += step(s, engine)
@@ -68,8 +85,8 @@ def test_final_never_repeats_or_changes():
 
 
 def test_partial_is_unconfirmed_tail():
-    engine = scripted(["a b c", "a b x y"])
     s = state()
+    engine = scripted(s, ["a b c", "a b x y"])
     step(s, engine)
     assert step(s, engine) == [{"final": "a b"}, {"partial": "x y"}]
 
@@ -80,42 +97,74 @@ def test_ready_for_pass_needs_a_second_of_new_audio():
     assert not s.ready_for_pass()
     s.feed(pcm(0.5))
     assert s.ready_for_pass()
-    s.run_pass(scripted([""]))
+    s.run_pass(scripted(s, [""]))
     assert not s.ready_for_pass()
 
 
-def test_buffer_trimmed_after_sentence_end():
-    engine = scripted([
-        result(("Ciao a tutti.", 0.0, 1.5), ("allora", 1.5, 2.0)),
-        result(("Ciao a tutti.", 0.0, 1.5), ("allora oggi", 1.5, 2.0)),
-        result(("allora oggi parliamo", 0.0, 1.5)),
-    ])
+# Reviewer repros: a re-decode that drops a filler or respells a number must
+# not shift the committed region (words are anchored by time, not count).
+UH = {"uh": (0.0, 0.3), "so": (0.3, 0.6), "we": (0.6, 0.9), "start": (0.9, 1.3),
+      "now": (1.3, 1.6), "today": (1.6, 2.0)}
+
+
+def timed(table, text):
+    return [(w, *table[w]) for w in text.split()]
+
+
+def test_dropped_filler_does_not_lose_a_word():
     s = state()
+    engine = scripted(s, [timed(UH, t) for t in [
+        "uh so we", "uh so we start", "so we start now", "so we start now today",
+        "so we start now today"]])
+    events = []
+    for _ in range(4):
+        events += step(s, engine)
+    events += s.flush(engine)
+    assert finals(events) == ["uh so we", "start", "now", "today"]
+
+
+def test_respelled_number_does_not_garble_finals():
+    t = {"it": (0.0, 0.3), "costs": (0.3, 0.7), "25": (0.7, 1.2), "twenty": (0.7, 0.95),
+         "five": (0.95, 1.2), "euro": (1.2, 1.6), "ok": (1.6, 1.9)}
+    s = state()
+    engine = scripted(s, [timed(t, x) for x in [
+        "it costs 25", "it costs 25 euro", "it costs twenty five euro",
+        "it costs twenty five euro ok", "it costs twenty five euro ok"]])
+    events = []
+    for _ in range(4):
+        events += step(s, engine)
+    events += s.flush(engine)
+    assert finals(events) == ["it costs 25", "euro", "ok"]
+
+
+def test_buffer_trimmed_after_sentence_end():
+    s = state()
+    engine = scripted(s, ["Ciao a tutti. allora", "Ciao a tutti. allora oggi",
+                          say("allora oggi parliamo", start=1.5)])
     step(s, engine)
     assert step(s, engine) == [{"final": "Ciao a tutti. allora"}, {"partial": "oggi"}]
-    # The whole first segment is committed and ends a sentence: cut at 1.5 s.
-    assert s.buffer_seconds == 0.5
+    # Cut right after "tutti." (ends at 1.5 s); "allora" stays in the buffer.
+    assert s.buffer_start == 1.5 and s.buffer_seconds == 0.5
     assert step(s, engine) == [{"final": "oggi"}, {"partial": "parliamo"}]
     assert len(engine.decode_calls[-1].audio) == int(1.5 * SR)
 
 
-def test_no_trim_while_the_sentence_segment_is_only_partly_committed():
-    engine = scripted([
-        result(("Ciao. Allora", 0.0, 2.0)),
-        result(("Ciao. Dunque", 0.0, 2.0)),
-    ])
+def test_cut_lands_after_the_sentence_word_not_the_segment():
     s = state()
+    engine = scripted(s, ["Ciao. Allora", "Ciao. Allora"])
     step(s, engine)
-    assert step(s, engine)[0] == {"final": "Ciao."}
-    assert s.buffer_seconds == 2.0  # "Dunque" shares the segment: nothing is cut
+    step(s, engine)
+    assert s.buffer_start == 0.5
 
 
 def test_buffer_never_exceeds_30s():
     # Every pass disagrees with the last, so nothing is ever confirmed.
     def decode(audio, lang, prompt):
         n = len(engine.decode_calls)
-        secs = int(len(audio) // SR)
-        return result(*[(f"p{n}w{i}", float(i), float(i + 1)) for i in range(secs)])
+        words = [Word(float(i), float(i + 1), f" p{n}w{i}", 0.9)
+                 for i in range(int(len(audio) // SR))]
+        seg = Segment(0, 0.0, len(audio) / SR, "", -0.1, 0.0, 1.0, 0.0, [], words)
+        return Result("", "", 0.0, [seg])
 
     engine = FakeEngine(decode)
     s = state()
@@ -129,6 +178,18 @@ def test_buffer_never_exceeds_30s():
     assert out and all(w.startswith("p") and "w" in w for f in out for w in f.split())
 
 
+def test_overflow_commit_rechooses_language():
+    s = state(preferred="it", max_buffer_s=3.0)
+    engine = scripted(s, ["uno due tre", "quattro cinque sei", "seven eight"], language="it")
+    step(s, engine, 2.0)
+    step(s, engine, 1.0)
+    engine.language = "en"
+    s.feed(pcm(1.0))  # 4 s > 3 s: the oldest words are committed, language dropped
+    step(s, engine, 0.0)
+    assert [c.language for c in engine.decode_calls] == ["it", "it", "en"]
+    assert len(engine.detect_calls) == 2
+
+
 def test_oversized_frame_still_fits():
     s = state()
     s.feed(pcm(40))
@@ -136,32 +197,25 @@ def test_oversized_frame_still_fits():
 
 
 def test_language_held_within_sentence_and_rechosen_after():
-    engine = scripted([
-        result(("Ciao a", 0.0, 1.0)),
-        result(("Ciao a tutti.", 0.0, 2.0)),
-        result(("Ciao a tutti.", 0.0, 2.0), ("Good", 2.0, 3.0)),
-        result(("Good morning", 0.0, 2.0)),
-    ], language="it")
     s = state(preferred="it")
+    engine = scripted(s, ["Ciao a", "Ciao a tutti.", "Ciao a tutti. Good",
+                          say("Good morning", start=1.5)], language="it")
     step(s, engine)
     engine.language = "en"  # detection would now say English...
     step(s, engine)  # ...but the sentence keeps Italian until committed
     assert [c.language for c in engine.decode_calls] == ["it", "it"]
     assert len(engine.detect_calls) == 1
-    assert finals(step(s, engine)) == ["tutti."]  # sentence committed, buffer cut
+    assert finals(step(s, engine)) == ["tutti."]  # sentence committed
     step(s, engine)
     assert [c.language for c in engine.decode_calls] == ["it", "it", "it", "en"]
     assert len(engine.detect_calls) == 2
 
 
 def test_mixed_italian_english_sentences():
-    engine = scripted([
-        result(("Buongiorno a tutti.", 0.0, 2.0)),
-        result(("Buongiorno a tutti.", 0.0, 2.0)),
-        result(("Let's start.", 0.0, 1.0)),
-        result(("Let's start.", 0.0, 2.0)),
-    ], language="it")
     s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["Buongiorno a tutti.", "Buongiorno a tutti.",
+                          say("Let's start.", start=1.5), say("Let's start.", start=1.5)],
+                      language="it")
     events = step(s, engine) + step(s, engine)
     engine.language = "en"
     events += step(s, engine) + step(s, engine)
@@ -169,20 +223,31 @@ def test_mixed_italian_english_sentences():
     assert [c.language for c in engine.decode_calls] == ["it", "it", "en", "en"]
 
 
-def test_unrecognised_language_uses_fallback():
-    engine = scripted(["bonjour"], language="fr")
+def test_italian_then_english_inside_one_segment():
+    # Whisper often puts both sentences in one segment; the English sentence
+    # is still decoded in English once the Italian one is committed.
     s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["Grazie a tutti.", "Grazie a tutti. Now",
+                          "Grazie a tutti. Now let us", say("Now let us begin.", start=1.5)],
+                     language="it")
+    step(s, engine)
+    engine.language = "en"
+    assert finals(step(s, engine)) == ["Grazie a tutti."]
+    step(s, engine)
+    step(s, engine)
+    assert [c.language for c in engine.decode_calls] == ["it", "it", "en", "en"]
+
+
+def test_unrecognised_language_uses_fallback():
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["bonjour"], language="fr")
     step(s, engine)
     assert engine.decode_calls[0].language == "en"
 
 
 def test_forced_language_never_detects():
-    engine = scripted([
-        result(("Hello.", 0.0, 1.0)),
-        result(("Hello.", 0.0, 1.0)),
-        result(("again", 0.0, 1.0)),
-    ])
     s = state(preferred="it", forced="de")
+    engine = scripted(s, ["Hello.", "Hello.", "again"])
     for _ in range(3):
         step(s, engine)
     assert engine.detect_calls == []
@@ -199,14 +264,14 @@ def test_odd_length_frames_reassemble():
         pos += size
         size = 3 if size == 1 else 1 if size == 5 else size + 2  # odd sizes
     assert s.ready_for_pass()
-    engine = scripted([""])
+    engine = scripted(s, [""])
     s.run_pass(engine)
     np.testing.assert_array_equal(engine.detect_calls[0], samples.astype(np.float32) / 32768)
 
 
 def test_silence_gives_no_events():
-    engine = scripted([], language="")
     s = state()
+    engine = scripted(s, [], language="")
     assert step(s, engine) == []
     assert step(s, engine) == []
     assert engine.decode_calls == []
@@ -214,8 +279,8 @@ def test_silence_gives_no_events():
 
 
 def test_flush_finalises_the_rest():
-    engine = scripted(["one two", "one two three", "one two three four"])
     s = state()
+    engine = scripted(s, ["one two", "one two three", "one two three four"])
     step(s, engine)
     step(s, engine)
     s.feed(pcm(0.2))
@@ -224,8 +289,8 @@ def test_flush_finalises_the_rest():
 
 
 def test_flush_without_new_audio_finalises_the_partial():
-    engine = scripted(["one two"])
     s = state()
+    engine = scripted(s, ["one two"])
     step(s, engine)
     assert s.flush(engine) == [{"final": "one two"}]
     assert len(engine.decode_calls) == 1

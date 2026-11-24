@@ -1,15 +1,18 @@
 """Live streams: LocalAgreement-2 over a rolling buffer, plus the websocket glue.
 
 StreamState is pure (no asyncio): feed it PCM, run a pass about once a second,
-and it returns ``{"partial": ...}`` / ``{"final": ...}`` events. A word becomes
-final when two consecutive passes agree on it (compared case-folded with
+and it returns ``{"partial": ...}`` / ``{"final": ...}`` events.
+
+Each pass decodes the buffer with word timestamps; words are kept in absolute
+stream time. Words that end by the last committed word's end (plus a small
+tolerance) are dropped, as is a 1-5 word re-decode of the last committed words
+that still overlaps it (as whisper_streaming does). A word of the remainder
+becomes final when the previous pass agrees on it (compared case-folded with
 punctuation stripped; the final carries the newer pass's text).
 
-Approximation: decode gives segment-level times only, so the buffer is cut at
-segment ends. After a sentence end is committed, the cut is made at the end of
-the latest segment that holds a sentence end and is committed in full (a
-segment that still holds unconfirmed words is not cut, so no word is lost).
-Committed words still inside the buffer are matched to the next pass by count.
+After a committed sentence end (``.``, ``?``, ``!``) the buffer is cut right
+after that word and the next sentence chooses its language again; so does an
+overflow commit, which keeps the buffer within ``max_buffer_s``.
 """
 from __future__ import annotations
 
@@ -24,11 +27,13 @@ from functools import partial
 
 import numpy as np
 
-from transcribe.engine import Engine, Result
+from transcribe.engine import Engine
 from transcribe.languages import choose
 
 SAMPLE_RATE = 16000
 PASS_EVERY = SAMPLE_RATE  # samples of new audio between passes
+TOLERANCE = 0.1  # seconds of slack on re-decoded word end times
+OVERLAP_WORDS = 5
 LANGUAGE = re.compile(r"[a-z]{2,3}")
 _CLOSERS = "\"'»”’)]"
 
@@ -36,8 +41,8 @@ _CLOSERS = "\"'»”’)]"
 @dataclass
 class _Word:
     text: str
-    seg: int
-    seg_end: float  # seconds from the start of the buffer
+    start: float  # absolute stream seconds
+    end: float
 
 
 def _norm(word: str) -> str:
@@ -46,11 +51,6 @@ def _norm(word: str) -> str:
 
 def _ends_sentence(word: str) -> bool:
     return word.rstrip(_CLOSERS).endswith((".", "?", "!"))
-
-
-def _words_of(result: Result) -> list[_Word]:
-    return [_Word(w, i, seg.end) for i, seg in enumerate(result.segments)
-            for w in seg.text.split()]
 
 
 def _join(words: list[_Word]) -> str:
@@ -62,14 +62,24 @@ class StreamState:
                  max_buffer_s: float = 30.0):
         self.preferred, self.fallback, self.forced = preferred, fallback, forced
         self._max = int(max_buffer_s * SAMPLE_RATE)
+        self._clear()
+
+    def _clear(self) -> None:
         self._odd = b""
         self._audio = np.zeros(0, dtype=np.float32)
+        self._offset = 0.0  # stream time of the buffer's first sample
         self._new = 0  # samples fed since the last pass
-        self._language: str | None = None  # held for the current sentence window
-        self._words: list[_Word] = []  # last hypothesis over the buffer
-        self._done = 0  # leading words of the buffer already sent as final
+        self._language: str | None = None  # held for the current sentence
+        self._decoded_in: str | None = None  # language of the last decode
+        self._last_end = 0.0  # end of the last committed word
+        self._recent: list[str] = []  # last committed words, for overlap removal
+        self._prev: list[_Word] = []  # last pass's unconfirmed words
         self._partial = ""
         self._queued: list[dict] = []  # events produced by feed()
+
+    @property
+    def buffer_start(self) -> float:
+        return self._offset
 
     @property
     def buffer_seconds(self) -> float:
@@ -86,7 +96,7 @@ class StreamState:
         self._new += len(samples)
         over = len(self._audio) - self._max
         if over > 0:
-            self._overflow(over / SAMPLE_RATE)
+            self._overflow(self._offset + over / SAMPLE_RATE)
 
     def ready_for_pass(self) -> bool:
         return self._new >= PASS_EVERY
@@ -97,37 +107,31 @@ class StreamState:
         language = self._window_language(engine)
         if language is None:
             return events
-        words = _words_of(engine.decode(self._audio, language, None))
-        previous, current = self._words[self._done:], words[self._done:]
+        current = self._hypothesis(engine, language)
         agreed = 0
-        while (agreed < min(len(previous), len(current))
-               and _norm(previous[agreed].text) == _norm(current[agreed].text)):
+        while (agreed < min(len(self._prev), len(current))
+               and _norm(self._prev[agreed].text) == _norm(current[agreed].text)):
             agreed += 1
+        self._prev = current[agreed:]
         if agreed:
-            events.append({"final": _join(current[:agreed])})
-        self._words, self._done = words, self._done + agreed
-        self._cut_after_sentence()
+            self._commit(current[:agreed], events)
         self._emit_partial(events)
         return events
 
     def flush(self, engine: Engine) -> list[dict]:
-        events, self._queued = self._queued, []
-        words = self._words
+        events, rest = self._queued, self._prev
         if self._new and len(self._audio):
             language = self._window_language(engine)
             if language is not None:
-                words = _words_of(engine.decode(self._audio, language, None))
-        rest = words[self._done:]
+                rest = self._hypothesis(engine, language)
         if rest:
             events.append({"final": _join(rest)})
-        self._audio = np.zeros(0, dtype=np.float32)
-        self._odd, self._new, self._words, self._done = b"", 0, [], 0
-        self._partial, self._language = "", None
+        self._clear()
         return events
 
     # -- internals ---------------------------------------------------------
     def _window_language(self, engine: Engine) -> str | None:
-        """The sentence window's language; None when there is no audio or speech."""
+        """The sentence's language; None when there is no audio or speech."""
         if self.forced:
             return self.forced
         if not len(self._audio):
@@ -137,45 +141,60 @@ class StreamState:
             if not detected:
                 return None
             self._language = choose(detected, self.preferred, self.fallback)
+            if self._language != self._decoded_in:
+                self._prev = []  # words heard in another language do not count
         return self._language
 
+    def _hypothesis(self, engine: Engine, language: str) -> list[_Word]:
+        """This pass's words after the committed ones, in stream time."""
+        result = engine.decode(self._audio, language, None, word_timestamps=True)
+        self._decoded_in = language
+        words = [_Word(w.text.strip(), self._offset + w.start, self._offset + w.end)
+                 for seg in result.segments for w in seg.words if w.text.strip()]
+        fresh = [w for w in words if w.end > self._last_end + TOLERANCE]
+        if fresh and fresh[0].start < self._last_end:
+            for n in range(min(len(fresh), len(self._recent), OVERLAP_WORDS), 0, -1):
+                if ([_norm(w.text) for w in fresh[:n]]
+                        == [_norm(t) for t in self._recent[-n:]]):
+                    return fresh[n:]
+        return fresh
+
+    def _commit(self, words: list[_Word], events: list[dict]) -> None:
+        events.append({"final": _join(words)})
+        self._last_end = max(self._last_end, words[-1].end)
+        self._recent = (self._recent + [w.text for w in words])[-OVERLAP_WORDS:]
+        ends = [w for w in words if _ends_sentence(w.text)]
+        if ends:
+            self._cut(ends[-1].end)
+            self._next_sentence()
+
+    def _next_sentence(self) -> None:
+        if not self.forced:
+            self._language = None
+
     def _emit_partial(self, events: list[dict]) -> None:
-        text = _join(self._words[self._done:])
+        text = _join(self._prev)
         if text != self._partial:
             self._partial = text
             events.append({"partial": text})
 
-    def _cut_after_sentence(self) -> None:
-        cut, has_end = None, False
-        for i, w in enumerate(self._words[:self._done]):
-            has_end = has_end or _ends_sentence(w.text)
-            last_of_seg = i + 1 == len(self._words) or self._words[i + 1].seg != w.seg
-            if last_of_seg:
-                if has_end:
-                    cut = w.seg_end
-                has_end = False
-        if cut is not None:
-            self._trim(cut)
-            self._language = None  # the next sentence chooses again
-
-    def _overflow(self, need_s: float) -> None:
-        """Buffer too long: commit the oldest words and cut at a segment end."""
-        upto = next((w.seg_end for w in self._words if w.seg_end >= need_s), None)
-        cut = need_s if upto is None else upto
-        n = sum(1 for w in self._words if w.seg_end <= cut)
-        if n > self._done:
-            self._queued.append({"final": _join(self._words[self._done:n])})
-            self._done = n
-        self._trim(cut)
+    def _overflow(self, need: float) -> None:
+        """Buffer too long: commit the oldest unconfirmed words, cut after them."""
+        upto = next((i for i, w in enumerate(self._prev) if w.end >= need), None)
+        taken = self._prev if upto is None else self._prev[:upto + 1]
+        self._prev = self._prev[len(taken):]
+        if taken:
+            self._commit(taken, self._queued)
+        self._cut(need if upto is None else taken[-1].end)
+        self._next_sentence()
         self._emit_partial(self._queued)
 
-    def _trim(self, cut_s: float) -> None:
-        self._audio = self._audio[int(round(cut_s * SAMPLE_RATE)):]
-        drop = 0
-        while drop < len(self._words) and self._words[drop].seg_end <= cut_s:
-            drop += 1
-        self._words = [_Word(w.text, w.seg, w.seg_end - cut_s) for w in self._words[drop:]]
-        self._done = max(0, self._done - drop)
+    def _cut(self, at: float) -> None:
+        """Drop the audio before stream time ``at``."""
+        n = int(round((at - self._offset) * SAMPLE_RATE))
+        n = max(0, min(n, len(self._audio)))
+        self._audio = self._audio[n:]
+        self._offset += n / SAMPLE_RATE
 
 
 # -- websocket glue ---------------------------------------------------------
@@ -254,13 +273,13 @@ async def serve_stream(ws, engine: Engine, scheduler, *, preferred: str | None,
                     return 1007
                 if state is None:
                     state = StreamState(preferred, fallback, forced)
-                    pass_task = asyncio.create_task(passes())
+                    pass_task = asyncio.create_task(passes(), name=f"stream-pass-{sid}")
                 if obj.get("end") is True:
                     break
             elif msg.get("bytes") is not None:
                 if state is None:
                     state = StreamState(preferred, fallback, None)
-                    pass_task = asyncio.create_task(passes())
+                    pass_task = asyncio.create_task(passes(), name=f"stream-pass-{sid}")
                 inbox.extend(msg["bytes"])
                 last_audio = time.monotonic()
                 wake.set()
@@ -280,4 +299,7 @@ async def serve_stream(ws, engine: Engine, scheduler, *, preferred: str | None,
     finally:
         if pass_task is not None:
             pass_task.cancel()
+            await asyncio.wait({pass_task})  # reap it; our own cancellation still propagates
+            if not pass_task.cancelled():
+                pass_task.exception()  # retrieved, so asyncio never logs it
         scheduler.forget_stream(sid)

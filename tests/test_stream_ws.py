@@ -1,6 +1,9 @@
 """WS /v1/stream: auth, protocol, limits, idle close, logging."""
+import asyncio
 import contextlib
 import logging
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -139,7 +142,10 @@ def test_idle_stream_closed(env):
     assert [e["final"] for e in events if "final" in e] == [TEXT]
 
 
-def test_stream_logs_neither_token_nor_text(env, caplog):
+def test_stream_route_log_line_has_neither_token_nor_text(env, caplog):
+    """Covers the app's own per-stream log line only. TestClient bypasses
+    uvicorn, whose websocket accept line would carry ?token=; the serve task
+    filters that line and tests it through a real server."""
     client, token, *_ = env
     with caplog.at_level(logging.DEBUG):
         with connect(client, token) as ws:
@@ -163,3 +169,29 @@ def test_failed_pass_closes_1011_without_logging_text(env, caplog):
             ws.send_bytes(pcm(1))
             assert closed_with(ws) == 1011
     assert TEXT not in caplog.text and "code=1011" in caplog.text
+
+
+def test_client_disconnect_mid_pass_leaves_nothing_running(env, caplog):
+    client, token, engine, _ = env
+    scheduler = client.app.state.scheduler
+    forgotten = []
+    real_forget = scheduler.forget_stream
+    scheduler.forget_stream = lambda sid: (forgotten.append(sid), real_forget(sid))
+    engine.block_on = threading.Event()
+    try:
+        with caplog.at_level(logging.INFO):
+            with connect(client, token) as ws:
+                ws.send_json({})
+                ws.send_bytes(pcm(1))
+                assert engine.entered.wait(2)  # the pass is running in the worker
+                ws.close(1001)
+                deadline = time.monotonic() + 2
+                while "route=/v1/stream" not in caplog.text and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert "code=1001" in caplog.text
+                assert len(forgotten) == 1 and scheduler._pass_count() == 0
+                names = client.portal.call(
+                    lambda: [t.get_name() for t in asyncio.all_tasks()])
+                assert not any(n.startswith("stream-pass-") for n in names)
+    finally:
+        engine.block_on.set()

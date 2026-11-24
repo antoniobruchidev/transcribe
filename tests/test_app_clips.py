@@ -179,3 +179,10 @@ def test_large_clip_never_rolls_to_disk(env, monkeypatch):
     r = post(client, headers, data=b"x" * (2 * 1024 * 1024))  # > 1 MB, < cap
     assert r.status_code == 400  # not decodable, but it was parsed
     assert rolled == [False]
+
+
+def test_clips_never_ask_for_word_timestamps(env):
+    client, headers, engine, *_ = env
+    v = post(client, headers, response_format="verbose_json").json()
+    assert "words" not in v["segments"][0]
+    assert engine.decode_calls[-1].word_timestamps is False
