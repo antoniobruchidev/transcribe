@@ -130,10 +130,12 @@ Binding anything other than loopback without both `--tls-cert` and
 ### systemd
 
 `transcribe setup` can write `~/.config/systemd/user/transcribe.service`. Start
-it with:
+it now and at every boot, even before you log in:
 
 ```sh
 systemctl --user enable --now transcribe
+loginctl enable-linger "$USER"     # start user services at boot, without a login
+journalctl --user -u transcribe    # its log
 ```
 
 ## Transcribe a clip
