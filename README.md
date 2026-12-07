@@ -13,6 +13,15 @@ five copies of a multi-gigabyte model in memory.
 Audio and transcripts are never logged or written to disk. Logs name the app,
 the route, the duration and the status, nothing else.
 
+## Requirements
+
+- Linux. macOS should work on CPU; it isn't tested.
+- Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/) to install it.
+- About 3 GB of disk for the default model, and a few GB of RAM or GPU
+  memory while it runs. A smaller model (`small`, `medium`) needs less.
+- Optional: an NVIDIA GPU with CUDA 12, or an AMD GPU with ROCm 7 (see
+  [Setup](#setup)). Without one it runs on the CPU, slower.
+
 ## Install
 
 ```sh
@@ -49,6 +58,10 @@ The walkthrough asks for:
      Setup reinstalls the tool with that wheel (`uv tool install --reinstall
      ... --with <wheel>`), from the same source you installed it from: the
      same git commit, the same checkout directory, or PyPI.
+     The AMD wheels come in the release's `rocm-python-wheels-Linux.zip`, one
+     per Python version. Pick the one matching the Python the tool runs on
+     (`cp313` for 3.13), or install with that Python from the start:
+     `UV_PYTHON=3.13 uv tool install ...`.
 3. **Preferred language.** Any two-letter code; `it`, `en`, `es`, `fr`, `de` and
    `pt` are suggested. The rule: a clip recognised as the preferred language is
    transcribed in it; a clip recognised as anything else is transcribed again in
@@ -166,6 +179,20 @@ needs `websockets>=14`.
 | Stream idle (no audio) | 60 s | flushed, then closed with 1000 |
 | Stream audio buffer | 30 s | oldest words are committed and cut |
 
+## Use it with eyeball
+
+[Eyeball](https://github.com/antoniobruchidev/eyeball) uses this service for
+its voice input. With transcribe set up and running on the same machine, run
+this once:
+
+```sh
+eyeball voice-setup
+```
+
+It gives eyeball its own token, kept in `~/.config/eyeball/transcribe.json`.
+Then start the dashboards with `eyeball serve --terminal --voice`, or restart
+the ones already running, and the microphone button appears.
+
 ## Licence
 
-MIT.
+[MIT](LICENSE).
