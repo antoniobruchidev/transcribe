@@ -17,6 +17,7 @@ def test_defaults_when_no_file(config_home):
         fallback_language="en",
         tls_cert=None,
         tls_key=None,
+        clip_timeout_s=120,
     )
 
 
@@ -31,6 +32,7 @@ def test_round_trip(config_home):
         fallback_language="en",
         tls_cert="/c.pem",
         tls_key="/k.pem",
+        clip_timeout_s=240,
     )
     save_settings(s)
     assert load_settings() == s
@@ -39,6 +41,11 @@ def test_round_trip(config_home):
 def test_unknown_keys_ignored(config_home):
     (config_home / "config.json").write_text(json.dumps({"port": 8000, "bogus": 1}))
     assert load_settings().port == 8000
+
+
+def test_config_from_an_older_version_gets_120_seconds(config_home):
+    (config_home / "config.json").write_text(json.dumps({"model": "m"}))
+    assert load_settings().clip_timeout_s == 120
 
 
 def test_cli_help_lists_subcommands(capsys):

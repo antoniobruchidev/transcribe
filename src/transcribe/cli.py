@@ -41,7 +41,7 @@ def _setup(args: argparse.Namespace) -> int:
 
     return run_setup(input, print, lambda cmd: subprocess.run(cmd).returncode,
                      lambda model: Path(snapshot_download(model)), real_tester,
-                     capture=capture_output)
+                     capture=capture_output, service=args.service)
 
 
 def _selftest(args: argparse.Namespace) -> int:
@@ -101,6 +101,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--port", type=int)
             p.add_argument("--tls-cert")
             p.add_argument("--tls-key")
+        if name == "setup":
+            p.add_argument("--service", action="store_true",
+                           help="write and enable the systemd user unit without asking")
         if name == "download":
             p.add_argument("model", nargs="?")
         if name == "token":

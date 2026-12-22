@@ -1,4 +1,6 @@
 import logging
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -155,6 +157,27 @@ def test_clip_timeout_is_504(env, monkeypatch):
     monkeypatch.setattr(app.state.scheduler, "submit_clip", slow)
     r = post(client, headers)
     assert r.status_code == 504 and r.json()["error"]["code"] == "timeout"
+
+
+def test_clip_route_gives_up_after_the_configured_time(config_home):
+    tokens = TokenStore(config_home / "tokens.json")
+    token = tokens.add("tester")
+    engine = FakeEngine({16000: TEXT})
+    engine.block_on = threading.Event()
+    holder = EngineHolder()
+    holder.engine = engine
+    app = create_app(Settings(clip_timeout_s=0.2), tokens, holder)
+    with TestClient(app) as client:
+        started = time.monotonic()
+        release = threading.Timer(5, engine.block_on.set)  # never hang a failing run
+        release.start()
+        try:
+            r = post(client, {"Authorization": f"Bearer {token}"})
+            assert r.status_code == 504 and r.json()["error"]["code"] == "timeout"
+            assert time.monotonic() - started < 4
+        finally:
+            release.cancel()
+            engine.block_on.set()
 
 
 def test_logs_never_contain_text(env, caplog):

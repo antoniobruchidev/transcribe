@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import unquote, urlparse
 
-from transcribe.config import Settings, load_settings, save_settings
+from transcribe.config import (
+    CPU_CLIP_TIMEOUT_S, CPU_MODEL, GPU_CLIP_TIMEOUT_S, GPU_MODEL, Settings, load_settings,
+    saved_keys, save_settings, valid_clip_timeout,
+)
 
 CT2_RELEASES = "https://github.com/OpenNMT/CTranslate2/releases"
 DIST = "transcribe-service"
@@ -20,6 +23,7 @@ NVIDIA_LIBS = ("NVIDIA needs the CUDA 12 cuBLAS library and cuDNN 9 installed on
                "(see https://github.com/SYSTRAN/faster-whisper#gpu).")
 LANGUAGES = ("it", "en", "es", "fr", "de", "pt")
 DEVICES = ("cpu", "nvidia", "amd")
+ENABLE_UNIT = ["systemctl", "--user", "enable", "--now", "transcribe"]
 
 
 def detect_gpu() -> str:
@@ -93,13 +97,53 @@ def _unit_text(executable: str) -> str:
     )
 
 
+def _default_model(device: str) -> str:
+    return CPU_MODEL if device == "cpu" else GPU_MODEL
+
+
+def _suggested_model(saved: Settings, keys: set[str], device: str) -> str:
+    """The model chosen earlier, else the default for this device. A saved
+    model counts as chosen when it differs from what setup suggested when it
+    saved it. Versions without ``clip_timeout_s`` suggested large-v3 everywhere."""
+    if "model" in keys:
+        then = _default_model(saved.device) if "clip_timeout_s" in keys else GPU_MODEL
+        if saved.model != then:
+            return saved.model
+    return _default_model(device)
+
+
+def _suggested_clip_timeout(saved: Settings, device: str) -> float:
+    """The device's default, unless someone set a time of their own."""
+    value = saved.clip_timeout_s
+    if valid_clip_timeout(value) and value not in (CPU_CLIP_TIMEOUT_S, GPU_CLIP_TIMEOUT_S):
+        return value
+    return CPU_CLIP_TIMEOUT_S if device == "cpu" else GPU_CLIP_TIMEOUT_S
+
+
+def _enable_unit(runner: Callable[[list[str]], int], say: Callable[[str], None]) -> int:
+    command = " ".join(ENABLE_UNIT)
+    try:
+        rc = runner(ENABLE_UNIT)
+    except OSError as e:
+        say(f"`{command}` failed: {e}. The config and model are saved.")
+        return 1
+    if rc != 0:
+        say(f"`{command}` failed (exit {rc}). The config and model are saved.")
+        return 1
+    say('Service enabled. To start it at boot before you log in: loginctl enable-linger "$USER" '
+        "(if it was already running: systemctl --user restart transcribe).")
+    return 0
+
+
 def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
               runner: Callable[[list[str]], int], downloader: Callable[[str], Path],
               tester: Callable[[Settings], str], *,
               detect_gpu: Callable[[], str] = detect_gpu,
               capture: Callable[[list[str]], str] = capture_output,
-              source: Callable[[], str] = install_source) -> int:
-    settings = load_settings()
+              source: Callable[[], str] = install_source,
+              service: bool = False) -> int:
+    saved = settings = load_settings()
+    keys = saved_keys()
     executable = _executable()
     installed_bin: str | None = None
 
@@ -139,9 +183,11 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
         say(f"A clip recognised as anything other than {lang} is transcribed again in English.")
     settings = replace(settings, preferred_language=lang)
 
-    model = _choose(ask, "Model", settings.model, bool)
+    kind = "cpu" if device == "cpu" else "gpu"
+    model = _choose(ask, "Model", _suggested_model(saved, keys, kind), bool)
     compute = _choose(ask, "Compute type", settings.compute_type, bool)
-    settings = replace(settings, model=model, compute_type=compute)
+    settings = replace(settings, model=model, compute_type=compute,
+                       clip_timeout_s=_suggested_clip_timeout(saved, kind))
 
     say(f"Downloading {model} ...")
     try:
@@ -166,11 +212,14 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             return 1
     say("Test transcription succeeded.")
 
-    if ask("Install a systemd user unit? [y/N]: ").strip().lower() in ("y", "yes"):
+    if service or ask("Install a systemd user unit? [y/N]: ").strip().lower() in ("y", "yes"):
         unit = Path.home() / ".config" / "systemd" / "user" / "transcribe.service"
         unit.parent.mkdir(parents=True, exist_ok=True)
         unit.write_text(_unit_text(executable))
-        say(f"Wrote {unit}. Start it with: systemctl --user enable --now transcribe")
+        if service:
+            say(f"Wrote {unit}.")
+            return _enable_unit(runner, say)
+        say(f"Wrote {unit}. Start it with: {' '.join(ENABLE_UNIT)}")
     return 0
 
 

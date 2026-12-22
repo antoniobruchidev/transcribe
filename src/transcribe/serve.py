@@ -12,7 +12,7 @@ from typing import Callable
 import uvicorn
 
 from transcribe.app import EngineHolder, create_app
-from transcribe.config import Settings, config_dir
+from transcribe.config import Settings, config_dir, valid_clip_timeout
 from transcribe.tokens import TokenStore
 
 log = logging.getLogger("transcribe.serve")
@@ -33,6 +33,13 @@ def check_bind(settings: Settings) -> None:
     if _is_loopback(settings.host) or (settings.tls_cert and settings.tls_key):
         return
     raise SystemExit(f"refusing to listen on {settings.host} without TLS: set tls_cert and tls_key")
+
+
+def check_clip_timeout(settings: Settings) -> None:
+    if not valid_clip_timeout(settings.clip_timeout_s):
+        raise SystemExit("clip_timeout_s must be a positive number of seconds, "
+                         f"not {settings.clip_timeout_s!r}: fix config.json or re-run "
+                         "`transcribe setup`")
 
 
 _QUERY = re.compile(r"(?<=\S)\?[^\s\"']*")
@@ -103,6 +110,7 @@ def start_loading(settings: Settings, holder: EngineHolder, engine_factory: Call
 
 def serve(settings: Settings, *, engine_factory: Callable | None = None) -> None:
     check_bind(settings)
+    check_clip_timeout(settings)
     os.environ["HF_HUB_OFFLINE"] = "1"
     if engine_factory is None:
         from transcribe.engine import FasterWhisperEngine as engine_factory

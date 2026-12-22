@@ -17,8 +17,9 @@ the route, the duration and the status, nothing else.
 
 - Linux. macOS should work on CPU; it isn't tested.
 - Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/) to install it.
-- About 3 GB of disk for the default model, and a few GB of RAM or GPU
-  memory while it runs. A smaller model (`small`, `medium`) needs less.
+- With a GPU the default model is `large-v3`: about 3 GB of disk, and a few GB
+  of RAM or GPU memory while it runs. On the CPU the default is `small`: about
+  500 MB of disk, and much less memory.
 - Optional: an NVIDIA GPU with CUDA 12, or an AMD GPU with ROCm 7 (see
   [Setup](#setup)). Without one it runs on the CPU, slower.
 
@@ -67,13 +68,20 @@ The walkthrough asks for:
    transcribed in it; a clip recognised as anything else is transcribed again in
    English (the fallback language). Streams apply the same rule to each
    sentence. With no preferred language the detected language is used.
-4. **Model and compute type.** Defaults: `Systran/faster-whisper-large-v3`,
-   `int8` on CPU, `float16` on GPU.
+4. **Model and compute type.** Defaults: `Systran/faster-whisper-small` with
+   `int8` on CPU, `Systran/faster-whisper-large-v3` with `float16` on GPU. A
+   model you chose before stays the suggestion. Setup also saves how long a clip
+   may take (`clip_timeout_s`, see [Limits](#limits)).
 5. It downloads the model, saves `~/.config/transcribe/config.json`, then runs
    a **self-test** in the installed environment, so a build or a missing
    library that cannot load the model on your GPU is caught here and not on
    the first request.
 6. It offers to write a systemd user unit (see below).
+
+`transcribe setup --service` asks the same questions except the last: it writes
+the unit and runs `systemctl --user enable --now transcribe` itself. It does not
+turn on lingering. If `systemctl` fails, setup exits with an error; the config
+and the model are already saved.
 
 `transcribe download [model]` fetches a model on its own. `serve` runs fully
 offline and refuses to start when the model is missing, naming this command.
@@ -129,14 +137,18 @@ Binding anything other than loopback without both `--tls-cert` and
 
 ### systemd
 
-`transcribe setup` can write `~/.config/systemd/user/transcribe.service`. Start
-it now and at every boot, even before you log in:
+`transcribe setup` can write `~/.config/systemd/user/transcribe.service`, and
+`transcribe setup --service` also enables and starts it. To start it by hand,
+now and at every boot, even before you log in:
 
 ```sh
 systemctl --user enable --now transcribe
 loginctl enable-linger "$USER"     # start user services at boot, without a login
 journalctl --user -u transcribe    # its log
 ```
+
+The service reads the config when it starts. After running setup again, restart
+it with `systemctl --user restart transcribe`.
 
 ## Transcribe a clip
 
@@ -175,11 +187,15 @@ needs `websockets>=14`.
 | Limit | Value | When exceeded |
 | --- | --- | --- |
 | Clip size | 25 MB | 413 |
-| Clip time (queue wait plus run) | 120 s | 504 |
+| Clip time (queue wait plus run) | `clip_timeout_s`: 240 s on CPU, 120 s on GPU | 504 |
 | Clips waiting | 8 | 503 with `Retry-After: 5` |
 | Open streams | 8 | closed with 1013 |
 | Stream idle (no audio) | 60 s | flushed, then closed with 1000 |
 | Stream audio buffer | 30 s | oldest words are committed and cut |
+
+`clip_timeout_s` is set in `config.json` and must be a positive number of
+seconds. Setup writes the value for your device and keeps one you changed
+yourself. A config without it uses 120 s.
 
 ## Use it with eyeball
 

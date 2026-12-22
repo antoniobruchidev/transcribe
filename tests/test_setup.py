@@ -4,9 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from transcribe.config import load_settings
+from transcribe.config import Settings, load_settings, save_settings
 from transcribe.setup_cmd import install_source, run_download, run_setup, source_from_direct_url
 
+SMALL = "Systran/faster-whisper-small"
+LARGE = "Systran/faster-whisper-large-v3"
+ENABLE = ["systemctl", "--user", "enable", "--now", "transcribe"]
 RULE = "A clip recognised as anything other than {} is transcribed again in English."
 
 
@@ -62,10 +65,10 @@ class Rig:
             raise self.test_result
         return self.test_result
 
-    def run(self):
+    def run(self, **kw):
         return run_setup(self.ask, self.say, self.runner, self.downloader, self.tester,
                          detect_gpu=lambda: self.detect, capture=self.capture,
-                         source=lambda: self.source)
+                         source=lambda: self.source, **kw)
 
     def capture(self, cmd):
         self.captured.append(cmd)
@@ -86,7 +89,8 @@ def test_cpu_setup_writes_config_no_install():
     assert rig.run() == 0
     s = load_settings()
     assert (s.device, s.compute_type, s.preferred_language) == ("cpu", "int8", "it")
-    assert s.model == "Systran/faster-whisper-large-v3"
+    assert s.model == SMALL
+    assert s.clip_timeout_s == 240
     assert rig.ran == []
     assert rig.downloaded == [s.model]
     assert len(rig.tested) == 1
@@ -252,7 +256,6 @@ def test_failing_gpu_selftest_returns_1_no_unit(home, tmp_path):
 def test_real_tester_decodes_with_vad_off(monkeypatch):
     import faster_whisper
 
-    from transcribe.config import Settings
     from transcribe.setup_cmd import real_tester
 
     calls = {}
@@ -316,7 +319,7 @@ def test_failed_download_is_a_clear_error_and_saves_nothing(config_home):
     rig = Rig("cpu", "it", "", "")
     rig.download_raises = OSError("offline")
     assert rig.run() == 1
-    assert "Downloading Systran/faster-whisper-large-v3 failed: OSError: offline" in rig.said
+    assert f"Downloading {SMALL} failed: OSError: offline" in rig.said
     assert rig.tested == []
     assert not (config_home / "config.json").exists()
 
@@ -327,3 +330,120 @@ def test_download_command_failure_returns_1(capsys):
 
     assert run_download("/not/a/repo", boom) == 1
     assert "Downloading /not/a/repo failed: ValueError: Repo id" in capsys.readouterr().out
+
+
+def run_once(device, model="", **rig_kw):
+    """One setup run taking every default except the device (and the model, if given)."""
+    wheel = []
+    if device == "amd":
+        path = Path(load_settings_dir()) / "w.whl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x")
+        wheel = [str(path)]
+    rig = Rig(device, *wheel, "en", model, "", "n", **rig_kw)
+    assert rig.run() == 0
+    return rig
+
+
+def load_settings_dir():
+    from transcribe.config import config_dir
+
+    return config_dir()
+
+
+@pytest.mark.parametrize("device", ["nvidia", "amd"])
+def test_gpu_suggests_large_and_120_seconds(device):
+    run_once(device)
+    s = load_settings()
+    assert (s.model, s.clip_timeout_s) == (LARGE, 120)
+
+
+@pytest.mark.parametrize("device", ["cpu", "nvidia"])
+def test_a_chosen_model_stays_the_suggestion(device):
+    run_once(device, "Systran/faster-whisper-medium")
+    again = run_once(device)
+    assert again.downloaded == ["Systran/faster-whisper-medium"]
+
+
+@pytest.mark.parametrize("device, model", [("cpu", LARGE), ("nvidia", SMALL)])
+def test_the_other_devices_default_typed_by_hand_stays(device, model):
+    run_once(device, model)
+    assert run_once(device).downloaded == [model]
+
+
+@pytest.mark.parametrize("first, second, expected", [
+    ("cpu", "nvidia", LARGE), ("nvidia", "cpu", SMALL),
+])
+def test_an_accepted_default_follows_the_device(first, second, expected):
+    run_once(first)
+    assert run_once(second).downloaded == [expected]
+
+
+@pytest.mark.parametrize("saved_device", ["cpu", "cuda"])
+def test_large_saved_by_an_older_version_is_not_a_choice_on_cpu(saved_device):
+    # before clip_timeout_s existed, large-v3 was suggested on every device
+    d = load_settings_dir()
+    d.mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"model": LARGE, "device": saved_device}))
+    assert run_once("cpu").downloaded == [SMALL]
+
+
+def test_small_saved_by_an_older_version_was_chosen():
+    d = load_settings_dir()
+    d.mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"model": SMALL, "device": "cpu"}))
+    assert run_once("nvidia").downloaded == [SMALL]
+
+
+def test_a_hand_set_clip_timeout_is_kept():
+    save_settings(Settings(clip_timeout_s=200))
+    run_once("cpu")
+    assert load_settings().clip_timeout_s == 200
+
+
+@pytest.mark.parametrize("bad", [0, -1, "240", None, True])
+def test_setup_replaces_an_unusable_clip_timeout(bad):
+    d = load_settings_dir()
+    d.mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"clip_timeout_s": bad}))
+    run_once("cpu")
+    assert load_settings().clip_timeout_s == 240
+
+
+def test_service_writes_and_enables_the_unit_without_asking(home):
+    rig = Rig("cpu", "en", "", "")  # no answer left for a unit question
+    assert rig.run(service=True) == 0
+    assert (home / ".config/systemd/user/transcribe.service").exists()
+    assert rig.ran == [ENABLE]
+    assert not any("unit" in p for p in rig.ask.prompts)
+    assert len([t for t in rig.said if "loginctl enable-linger" in t]) == 1
+
+
+@pytest.mark.parametrize("failure", ["exit code", "no systemctl"])
+def test_service_reports_a_systemctl_failure_after_saving(failure):
+    rig = Rig("cpu", "en", "", "", runner_rc=1 if failure == "exit code" else 0)
+    if failure == "no systemctl":
+        rig.runner_raises = FileNotFoundError(2, "No such file or directory", "systemctl")
+    assert rig.run(service=True) == 1
+    assert load_settings().model == SMALL and rig.downloaded == [SMALL]
+    assert "systemctl --user enable --now transcribe" in rig.said[-1]
+    assert "failed" in rig.said[-1]
+    assert not any("enable-linger" in t for t in rig.said)
+
+
+def test_service_is_not_enabled_after_a_failed_selftest(home):
+    rig = Rig("cpu", "en", "", "", test_result=RuntimeError("boom"))
+    assert rig.run(service=True) == 1
+    assert rig.ran == []
+    assert not (home / ".config/systemd/user/transcribe.service").exists()
+
+
+@pytest.mark.parametrize("argv, expected", [(["setup"], False), (["setup", "--service"], True)])
+def test_cli_passes_the_service_flag(monkeypatch, argv, expected):
+    from transcribe import setup_cmd
+    from transcribe.cli import main
+
+    seen = []
+    monkeypatch.setattr(setup_cmd, "run_setup", lambda *a, **kw: seen.append(kw["service"]) or 0)
+    assert main(argv) == 0
+    assert seen == [expected]

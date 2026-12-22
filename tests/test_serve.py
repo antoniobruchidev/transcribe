@@ -142,3 +142,13 @@ def test_tokens_never_reach_logs(served_logs):
     for line in lines:
         assert token not in line
         assert "/v1/stream" in line and "?" not in line
+
+
+@pytest.mark.parametrize("bad", [0, -5, "120", None, True, float("inf"), float("nan")])
+def test_unusable_clip_timeout_refused(config_home, bad):
+    def factory(model, device, compute_type):
+        raise AssertionError("must not get as far as loading")
+
+    with pytest.raises(SystemExit) as e:
+        serve(Settings(port=0, clip_timeout_s=bad), engine_factory=factory)
+    assert "clip_timeout_s must be a positive number of seconds" in str(e.value)

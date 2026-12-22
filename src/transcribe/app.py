@@ -25,7 +25,6 @@ from transcribe.tokens import TokenStore
 log = logging.getLogger("transcribe.http")
 
 MAX_CLIP_BYTES = 25 * 1024 * 1024
-CLIP_TIMEOUT = 120
 RESPONSE_FORMATS = {"json", "text", "verbose_json"}
 LANGUAGE = re.compile(r"[a-z]{2,3}")
 
@@ -234,7 +233,7 @@ def create_app(settings: Settings, tokens: TokenStore, engine_holder: EngineHold
 
         try:
             result = await _unless_disconnected(
-                request, scheduler.submit_clip(job, timeout=CLIP_TIMEOUT))
+                request, scheduler.submit_clip(job, timeout=settings.clip_timeout_s))
         except QueueFull:
             raise ApiError(503, "queue_full", "Too many clips are waiting; retry shortly.",
                            "server_error", {"Retry-After": "5"})
