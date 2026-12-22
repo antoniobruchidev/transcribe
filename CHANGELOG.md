@@ -7,6 +7,16 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `transcribe setup --service` installs and (re)starts the service without asking, and keeps a copy of a unit file you had edited.
+
+### Changed
+
+- Without a graphics card, setup now suggests the smaller `small` model and lets a clip take 240 seconds instead of 120.
+
+## [0.1.0] - 2026-12-22
+
+### Added
+
 - One Whisper model per computer, shared by every app that needs speech-to-text.
 - Transcribe an audio clip with an OpenAI-compatible endpoint, as JSON, plain text or with segments.
 - Live transcription over a WebSocket, with partial text that settles into final text.
@@ -16,9 +26,7 @@ All notable changes to this project are documented here. The format follows
 - A separate token for each app, which can be listed and revoked.
 - HTTPS for use over a tailnet, either behind Tailscale or with your own certificate.
 - An optional systemd user service.
-- `transcribe setup --service` installs and (re)starts the service without asking, and keeps a copy of a unit file you had edited.
 - Limits on clip size, waiting time, queued clips and open streams, so one app cannot starve the rest.
 
-### Changed
-
-- Without a graphics card, setup now suggests the smaller `small` model and lets a clip take 240 seconds instead of 120.
+[Unreleased]: https://github.com/antoniobruchidev/transcribe/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/antoniobruchidev/transcribe/releases/tag/v0.1.0
