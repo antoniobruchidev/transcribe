@@ -7,11 +7,18 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- `transcribe setup --service` installs and (re)starts the service without asking, and keeps a copy of a unit file you had edited.
+- `transcribe setup --service` asks the usual setup questions, then installs and (re)starts the service itself, checks that it answers, and keeps a copy of a unit file that differs from the new one.
 
 ### Changed
 
 - Without a graphics card, setup now suggests the smaller `small` model and lets a clip take 240 seconds instead of 120.
+
+### Fixed
+
+- Setup without a terminal ends with one clear line instead of a traceback.
+- On a computer where an AMD card is detected, answering `cpu` at the wheel question sets up for the CPU.
+- The systemd service uses the same config and model folders as setup, when you set them with environment variables.
+- The systemd service starts when transcribe is installed in a folder with a space in its name.
 
 ## [0.1.0] - 2026-12-22
 

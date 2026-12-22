@@ -56,6 +56,7 @@ The walkthrough asks for:
    - **AMD:** you need a ROCm build of CTranslate2. Download the wheel for your
      system and Python version from
      <https://github.com/OpenNMT/CTranslate2/releases> and give setup its path.
+     Without a wheel, answer `cpu` there to set up for the CPU instead.
      Setup reinstalls the tool with that wheel (`uv tool install --reinstall
      ... --with <wheel>`), from the same source you installed it from: the
      same git commit, the same checkout directory, or PyPI.
@@ -78,11 +79,18 @@ The walkthrough asks for:
    the first request.
 6. It offers to write a systemd user unit (see below).
 
-`transcribe setup --service` asks the same questions except the last: it writes
+`transcribe setup --service` asks the same questions except the last (so it
+needs a terminal too): it writes
 the unit and then runs `systemctl --user daemon-reload`, `enable transcribe` and
 `restart transcribe` itself, so a service that was already running picks up the
-new settings. It does not turn on lingering. If `systemctl` fails, setup exits
-with an error; the config and the model are already saved.
+new settings. It then asks the service's `/healthz` for up to 60 seconds and
+says it is running only when it answers with your model (or that the model is
+still loading). Otherwise setup exits with an error and points to
+`journalctl --user -u transcribe`. It does not turn on lingering. If `systemctl`
+fails, setup exits with an error; the config and the model are already saved.
+
+The unit keeps `TRANSCRIBE_CONFIG_DIR`, `HF_HOME` and `HF_HUB_CACHE` if they are
+set when you run setup, so the service reads the same files. No token is written.
 
 If a unit file of yours is there already and differs from the one setup writes
 (or is a symlink), setup first saves it as `transcribe.service.bak` (then

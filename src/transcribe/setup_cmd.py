@@ -1,11 +1,16 @@
 """Interactive first-time setup and model download."""
 from __future__ import annotations
 
+import functools
+import http.client
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
+import time
+import urllib.request
 from dataclasses import replace
 from importlib import metadata
 from pathlib import Path
@@ -27,6 +32,10 @@ DEVICES = ("cpu", "nvidia", "amd")
 START_HINT = "systemctl --user enable --now transcribe"
 # restart, so a service that already runs picks up the new unit and config
 SERVICE_STEPS = (["daemon-reload"], ["enable", "transcribe"], ["restart", "transcribe"])
+HEALTH_WAIT_S = 60
+LOG_HINT = "See why with: journalctl --user -u transcribe"
+# what setup ran with and the service must see too; never a token
+UNIT_ENVIRONMENT = ("TRANSCRIBE_CONFIG_DIR", "HF_HOME", "HF_HUB_CACHE")
 
 
 def detect_gpu() -> str:
@@ -83,12 +92,36 @@ def _choose(ask, prompt: str, default: str, valid: Callable[[str], bool]) -> str
             return answer
 
 
-def _ask_wheel(ask, say) -> str:
+def _ask_wheel(ask, say) -> str | None:
+    """The wheel's path, or None when the person would rather run on the CPU."""
     while True:
-        path = ask("Path to the downloaded CTranslate2 wheel (.whl): ").strip()
+        path = ask("Path to the downloaded CTranslate2 wheel (.whl), "
+                   "or cpu to run on the CPU instead: ").strip()
+        if path.lower() == "cpu":
+            return None
         if path.endswith(".whl") and Path(path).expanduser().is_file():
             return str(Path(path).expanduser())
         say(f"{path!r} is not an existing .whl file.")
+
+
+def _systemd_quoted(value: str) -> str:
+    """For inside double quotes in a unit: C escapes, and `%` starts a specifier.
+    `$` stays: systemd reads it literally in Environment= and in the program path."""
+    for old, new in (("\\", "\\\\"), ('"', '\\"'), ("\n", "\\n"), ("%", "%%")):
+        value = value.replace(old, new)
+    return value
+
+
+def _unit_environment() -> str:
+    lines = ""
+    for name in UNIT_ENVIRONMENT:
+        value = os.environ.get(name)
+        if not value:
+            continue
+        if name.startswith("HF_"):  # as huggingface_hub reads them
+            value = os.path.expanduser(os.path.expandvars(value))
+        lines += f'Environment="{name}={_systemd_quoted(os.path.abspath(value))}"\n'
+    return lines
 
 
 def _unit_text(executable: str) -> str:
@@ -97,7 +130,8 @@ def _unit_text(executable: str) -> str:
         "Description=transcribe speech-to-text service\n"
         "After=network.target\n\n"
         "[Service]\n"
-        f"ExecStart={executable} serve\n"
+        f"{_unit_environment()}"
+        f'ExecStart="{_systemd_quoted(executable)}" serve\n'
         "Restart=on-failure\n\n"
         "[Install]\n"
         "WantedBy=default.target\n"
@@ -136,7 +170,7 @@ def _free_backup(unit: Path) -> Path:
 
 
 def _write_unit(unit: Path, text: str, say: Callable[[str], None]) -> None:
-    """Write the unit, first saving one that the person changed or linked."""
+    """Write the unit, first saving a different or linked one."""
     unit.parent.mkdir(parents=True, exist_ok=True)
     link = unit.is_symlink()
     if link or (unit.exists() and unit.read_bytes() != text.encode()):
@@ -145,8 +179,69 @@ def _write_unit(unit: Path, text: str, say: Callable[[str], None]) -> None:
             unit.rename(backup)  # keeps the link; its target is never written
         else:
             shutil.copy2(unit, backup)
-        say(f"The earlier {unit.name} had changes of its own; it is saved as {backup}.")
+        what = "was a link" if link else "differs from the new one"
+        say(f"The earlier {unit.name} {what}; it is saved as {backup}.")
     unit.write_text(text)
+
+
+def health_url(settings: Settings) -> str:
+    """Where this computer reaches the service it configured."""
+    host = settings.host.strip("[]")
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1", "": "127.0.0.1"}.get(host, host)
+    if ":" in host:
+        host = f"[{host}]"
+    scheme = "https" if settings.tls_cert and settings.tls_key else "http"
+    return f"{scheme}://{host}:{settings.port}/healthz"
+
+
+def probe_health(settings: Settings) -> dict | None:
+    """The answer of /healthz, or None. The certificate is not checked: it names
+    the tailnet host, not this address, and nothing secret is sent."""
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         urllib.request.HTTPSHandler(context=context))
+    try:
+        with opener.open(health_url(settings), timeout=2) as response:
+            answer = json.loads(response.read(65536))
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return answer if isinstance(answer, dict) else None
+
+
+def _check_running(settings: Settings, say: Callable[[str], None],
+                   health: Callable[[Settings], dict | None],
+                   sleep: Callable[[float], None], clock: Callable[[], float]) -> int:
+    """`systemctl restart` succeeds even if `serve` exits at once, so ask the
+    service itself."""
+    url = health_url(settings)
+    boot = 'To start it at boot before you log in: loginctl enable-linger "$USER"'
+    deadline = clock() + HEALTH_WAIT_S
+    while True:
+        answer = health(settings)
+        model = answer.get("model") if answer else None
+        if model is not None:
+            if model != settings.model:
+                say(f"Another service answers at {url}, with model {model}. {LOG_HINT}")
+                return 1
+            if not answer.get("ok"):
+                say(f"The service failed: {answer.get('error', 'no reason given')}. {LOG_HINT}")
+                return 1
+            if answer.get("loaded"):
+                say(f"transcribe is running with {model} at {url}.")
+                say(boot)
+                return 0
+        if clock() >= deadline:
+            break
+        sleep(1)
+    if model is not None:
+        say(f"The service answers at {url}, but {model} is still loading. "
+            "Follow it with: journalctl --user -u transcribe")
+        say(boot)
+        return 0
+    say(f"The service was restarted, but nothing answers at {url}. {LOG_HINT}")
+    return 1
 
 
 def _start_service(runner: Callable[[list[str]], int], say: Callable[[str], None]) -> int:
@@ -162,24 +257,46 @@ def _start_service(runner: Callable[[list[str]], int], say: Callable[[str], None
             say(f"{failed} (exit {rc}). The config and model are saved. If there is no user "
                 "session here, run setup again from a normal login on this computer.")
             return 1
-    say('Service enabled and started. To start it at boot before you log in: '
-        'loginctl enable-linger "$USER"')
     return 0
 
 
+def _needs_answers(setup):
+    """No input left at any question (no terminal, Ctrl-D): one line, no traceback."""
+    @functools.wraps(setup)
+    def run(ask, say, *args, **kwargs) -> int:
+        try:
+            return setup(ask, say, *args, **kwargs)
+        except EOFError:
+            say("\nsetup needs a terminal: there is no input to answer its questions.")
+            return 1
+
+    return run
+
+
+@_needs_answers
 def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
               runner: Callable[[list[str]], int], downloader: Callable[[str], Path],
               tester: Callable[[Settings], str], *,
               detect_gpu: Callable[[], str] = detect_gpu,
               capture: Callable[[list[str]], str] = capture_output,
               source: Callable[[], str] = install_source,
-              service: bool = False) -> int:
+              service: bool = False,
+              health: Callable[[Settings], dict | None] = probe_health,
+              sleep: Callable[[float], None] = time.sleep,
+              clock: Callable[[], float] = time.monotonic) -> int:
     saved = settings = load_settings()
     keys = saved_keys()
     executable = _executable()
     installed_bin: str | None = None
 
     device = _choose(ask, "Device (cpu, nvidia, amd)", detect_gpu(), lambda a: a in DEVICES)
+    wheel = None
+    if device == "amd":
+        say(f"AMD needs a ROCm build of CTranslate2. Download the wheel for your system "
+            f"from {CT2_RELEASES} (ROCm build, matching your Python version).")
+        wheel = _ask_wheel(ask, say)
+        if wheel is None:
+            device = "cpu"
     if device == "cpu":
         settings = replace(settings, device="cpu", compute_type="int8")
     elif device == "nvidia":
@@ -187,9 +304,6 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
         say(NVIDIA_LIBS + " The self-test below checks them.")
         settings = replace(settings, device="cuda", compute_type="float16")
     else:
-        say(f"AMD needs a ROCm build of CTranslate2. Download the wheel for your system "
-            f"from {CT2_RELEASES} (ROCm build, matching your Python version).")
-        wheel = _ask_wheel(ask, say)
         try:
             rc = runner(["uv", "tool", "install", "--reinstall", source(), "--with", wheel])
         except FileNotFoundError:
@@ -249,7 +363,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
         _write_unit(unit, _unit_text(executable), say)
         if service:
             say(f"Wrote {unit}.")
-            return _start_service(runner, say)
+            return (_start_service(runner, say)
+                    or _check_running(settings, say, health, sleep, clock))
         say(f"Wrote {unit}. Start it with: {START_HINT}")
     return 0
 

@@ -1,5 +1,11 @@
 import json
+import os
+import shutil
+import ssl
 import subprocess
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -28,6 +34,10 @@ class Script:
         return self.answers.pop(0)
 
 
+def healthz(model, loaded=True, ok=True, **extra):
+    return {"ok": ok, "model": model, "loaded": loaded, **extra}
+
+
 class Rig:
     def __init__(self, *answers, test_result="ok", detect="cpu", runner_rc=0):
         self.ask = Script(*answers)
@@ -43,6 +53,9 @@ class Rig:
         self.source = "git+https://example.invalid/transcribe@abc123"
         self.runner_raises = None
         self.fail_on = None
+        self.answers = None  # /healthz answers in turn, the last repeats; None: all is well
+        self.probed = []
+        self.now = 0.0
         self.capture_raises = None
         self.download_raises = None
 
@@ -74,7 +87,17 @@ class Rig:
     def run(self, **kw):
         return run_setup(self.ask, self.say, self.runner, self.downloader, self.tester,
                          detect_gpu=lambda: self.detect, capture=self.capture,
-                         source=lambda: self.source, **kw)
+                         source=lambda: self.source, health=self.health,
+                         sleep=self.sleep, clock=lambda: self.now, **kw)
+
+    def health(self, settings):
+        self.probed.append(settings)
+        if self.answers is None:
+            return healthz(settings.model)
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    def sleep(self, seconds):
+        self.now += seconds
 
     def capture(self, cmd):
         self.captured.append(cmd)
@@ -85,6 +108,8 @@ class Rig:
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
+    monkeypatch.delenv("HF_HOME", raising=False)
+    monkeypatch.delenv("HF_HUB_CACHE", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("TRANSCRIBE_CONFIG_DIR", str(tmp_path / "cfg"))
     return tmp_path / "home"
@@ -221,8 +246,8 @@ def test_unit_file_contents(home):
     unit = (home / ".config/systemd/user/transcribe.service").read_text()
     assert "ExecStart=" in unit and unit.count("transcribe") >= 2
     exec_line = next(l for l in unit.splitlines() if l.startswith("ExecStart="))
-    assert exec_line.endswith(" serve")
-    assert Path(exec_line[len("ExecStart="):-len(" serve")]).is_absolute()
+    assert exec_line.startswith('ExecStart="') and exec_line.endswith('" serve')
+    assert Path(exec_line[len('ExecStart="'):-len('" serve')]).is_absolute()
     assert "Restart=on-failure" in unit
     assert "WantedBy=default.target" in unit
     assert any("systemctl --user enable --now transcribe" in t for t in rig.said)
@@ -247,7 +272,7 @@ def test_gpu_unit_names_tested_binary(home, tmp_path):
     rig = Rig("amd", str(wheel), "en", "", "", "y")
     assert rig.run() == 0
     unit = (home / ".config/systemd/user/transcribe.service").read_text()
-    assert "ExecStart=/uvbin/transcribe serve\n" in unit
+    assert 'ExecStart="/uvbin/transcribe" serve\n' in unit
 
 
 def test_failing_gpu_selftest_returns_1_no_unit(home, tmp_path):
@@ -475,7 +500,7 @@ def test_an_edited_unit_is_backed_up_before_it_is_replaced(home, service):
     assert "Description=transcribe" in (d / "transcribe.service").read_text()
     assert len(backup_lines(rig)) == 1
     assert str(d / "transcribe.service.bak") in backup_lines(rig)[0]
-    assert "changes" in backup_lines(rig)[0]
+    assert "differs from the new one" in backup_lines(rig)[0]
 
 
 def test_an_identical_unit_gets_no_backup(home):
@@ -515,6 +540,17 @@ def test_a_symlinked_unit_is_saved_and_never_written_through(home, tmp_path, tar
     assert not unit.is_symlink() and "Description=transcribe" in unit.read_text()
     assert (target.read_text() if target.exists() else None) == target_text
     assert len(backup_lines(rig)) == 1
+    assert "was a link" in backup_lines(rig)[0]
+
+
+def test_a_unit_from_0_1_0_is_said_to_differ(home):
+    d = unit_dir(home)
+    (d / "transcribe.service").write_text(
+        "[Unit]\nDescription=transcribe speech-to-text service\nAfter=network.target\n\n"
+        "[Service]\nExecStart=/home/me/.local/bin/transcribe serve\nRestart=on-failure\n\n"
+        "[Install]\nWantedBy=default.target\n")
+    [line] = backup_lines(service_run())
+    assert "differs from the new one" in line and "changes of its own" not in line
 
 
 def executable(path, mode=0o755):
@@ -557,3 +593,217 @@ def test_cli_passes_the_service_flag(monkeypatch, argv, expected):
     monkeypatch.setattr(setup_cmd, "run_setup", lambda *a, **kw: seen.append(kw["service"]) or 0)
     assert main(argv) == 0
     assert seen == [expected]
+
+
+# -- no terminal -------------------------------------------------------------
+
+def run_out(*answers):
+    """input() with only these answers, then end of file."""
+    left = list(answers)
+
+    def ask(prompt):
+        if not left:
+            raise EOFError
+        return left.pop(0)
+
+    return ask
+
+
+@pytest.mark.parametrize("answers", [(), ("cpu",), ("cpu", "en"), ("cpu", "en", ""), ("amd",)],
+                         ids=["device", "language", "model", "compute", "wheel"])
+def test_no_input_left_is_one_line_and_writes_nothing(home, config_home, answers):
+    rig = Rig()
+    rig.ask = run_out(*answers)
+    assert rig.run(service=True) == 1
+    assert "needs a terminal" in rig.said[-1]
+    assert rig.downloaded == [] and rig.ran == []
+    assert not (config_home / "config.json").exists()
+    assert not (home / ".config/systemd").exists()
+
+
+def test_no_input_at_the_unit_question_writes_no_unit(home):
+    rig = Rig()
+    rig.ask = run_out("cpu", "en", "", "")
+    assert rig.run() == 1
+    assert "needs a terminal" in rig.said[-1]
+    assert not (home / ".config/systemd").exists()
+
+
+def test_setup_with_stdin_closed_has_no_traceback(home, config_home):
+    done = subprocess.run(
+        [sys.executable, "-c", "from transcribe.cli import main; "
+         "raise SystemExit(main(['setup', '--service']))"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    assert done.returncode == 1
+    assert "needs a terminal" in done.stdout
+    assert "Traceback" not in done.stderr and "EOFError" not in done.stderr
+    assert not (config_home / "config.json").exists()
+
+
+# -- is the service really running? ------------------------------------------
+
+def service_rig(answers):
+    rig = Rig("cpu", "en", "", "")
+    rig.answers = answers
+    return rig
+
+
+def said(rig, text):
+    return [t for t in rig.said if text in t]
+
+
+def test_running_is_said_only_after_healthz_answers_with_the_model():
+    rig = service_rig([None, None, healthz(SMALL, loaded=False), healthz(SMALL)])
+    assert rig.run(service=True) == 0
+    assert len(rig.probed) == 4
+    assert rig.probed[0].model == SMALL
+    assert len(said(rig, f"transcribe is running with {SMALL}")) == 1
+    assert len(said(rig, "loginctl enable-linger")) == 1
+
+
+def test_a_model_still_loading_at_the_end_is_said_so():
+    rig = service_rig([healthz(SMALL, loaded=False)])
+    assert rig.run(service=True) == 0
+    assert said(rig, "still loading") and not said(rig, "is running")
+    assert rig.now == setup_cmd.HEALTH_WAIT_S
+
+
+@pytest.mark.parametrize("answers", [
+    [None],
+    [{"status": "some other program"}],
+    [healthz(LARGE)],
+    [healthz(SMALL, loaded=False, ok=False, error="no such device")],
+    [healthz(SMALL, loaded=False), None],
+], ids=["nothing", "not transcribe", "another model", "load failed", "died while loading"])
+def test_a_service_that_does_not_serve_is_an_error(answers):
+    rig = service_rig(answers)
+    assert rig.run(service=True) == 1
+    assert "journalctl --user -u transcribe" in rig.said[-1]
+    assert not said(rig, "is running") and not said(rig, "enable-linger")
+    assert load_settings().model == SMALL
+
+
+@pytest.mark.parametrize("settings, url", [
+    (dict(), "http://127.0.0.1:7390/healthz"),
+    (dict(port=9000, host="0.0.0.0", tls_cert="c", tls_key="k"), "https://127.0.0.1:9000/healthz"),
+    (dict(host="::"), "http://[::1]:7390/healthz"),
+    (dict(host="[::1]"), "http://[::1]:7390/healthz"),
+    (dict(host="192.168.1.20", tls_cert="c", tls_key="k"), "https://192.168.1.20:7390/healthz"),
+])
+def test_health_url(settings, url):
+    assert setup_cmd.health_url(Settings(**settings)) == url
+
+
+def stub_server(body, tls=None):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200 if self.path == "/healthz" else 404)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)  # any free port
+    if tls:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(*tls)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize("body, expected", [
+    (b'{"ok": true, "model": "m", "loaded": true}', {"ok": True, "model": "m", "loaded": True}),
+    (b"<html>", None),
+    (b"[1]", None),
+])
+def test_probe_reads_healthz_and_ignores_proxies(monkeypatch, body, expected):
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    server = stub_server(body)
+    try:
+        assert setup_cmd.probe_health(Settings(port=server.server_port)) == expected
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert setup_cmd.probe_health(Settings(port=server.server_port)) is None  # nothing there
+
+
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="needs openssl for a certificate")
+def test_probe_uses_https_with_a_certificate_for_another_name(tmp_path):
+    cert, key = str(tmp_path / "c.pem"), str(tmp_path / "k.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=my-box.example.ts.net", "-keyout", key, "-out", cert],
+                   check=True, capture_output=True)
+    server = stub_server(b'{"ok": true}', tls=(cert, key))
+    try:
+        settings = Settings(port=server.server_port, tls_cert=cert, tls_key=key)
+        assert setup_cmd.probe_health(settings) == {"ok": True}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# -- the unit ------------------------------------------------------------------
+
+def unit_text(home):
+    return (home / ".config/systemd/user/transcribe.service").read_text()
+
+
+def environment_lines(home):
+    return [l for l in unit_text(home).splitlines() if l.startswith("Environment=")]
+
+
+def test_unit_keeps_the_directories_setup_used(home, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("TRANSCRIBE_CONFIG_DIR", 'my cfg 100% "a"\\b $X')
+    monkeypatch.setenv("HF_HOME", "~/hf")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "hf_secret2")
+    service_run()
+    cfg = str(tmp_path) + '/my cfg 100%% \\"a\\"\\\\b $X'
+    assert environment_lines(home) == [
+        f'Environment="TRANSCRIBE_CONFIG_DIR={cfg}"',
+        f'Environment="HF_HOME={home}/hf"',
+        f'Environment="HF_HUB_CACHE={tmp_path}/cache"',
+    ]
+    assert "hf_secret" not in unit_text(home) and "TOKEN" not in unit_text(home)
+
+
+def test_unit_has_no_environment_when_nothing_is_set(home, monkeypatch):
+    monkeypatch.delenv("TRANSCRIBE_CONFIG_DIR")
+    monkeypatch.setenv("HF_HOME", "")
+    service_run()
+    assert environment_lines(home) == []
+
+
+def test_unit_quotes_the_program_path():
+    text = setup_cmd._unit_text('/a b/100%/$HOME/transcribe')
+    # systemd takes `$` in the program path literally: `$$` would name another file
+    assert 'ExecStart="/a b/100%%/$HOME/transcribe" serve\n' in text
+
+
+@pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="needs systemd-analyze")
+def test_systemd_accepts_a_program_path_with_spaces_and_signs(tmp_path):
+    program = executable(tmp_path / "a b 100% $HOME ${X};#" / "transcribe")
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "quoted.service").write_text(setup_cmd._unit_text(str(program)))
+    done = subprocess.run(["systemd-analyze", "--user", "verify", str(units / "quoted.service")],
+                          capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "SYSTEMD_UNIT_PATH": f"{units}:"})
+    assert "quoted.service" not in done.stderr, done.stderr
+
+
+# -- getting out of the wheel question -------------------------------------------
+
+@pytest.mark.parametrize("reply", ["cpu", " CPU "])
+def test_cpu_at_the_wheel_question_continues_as_a_cpu_setup(reply):
+    rig = Rig("", reply, "en", "", "", "n")
+    rig.detect = "amd"
+    assert rig.run() == 0
+    assert "cpu" in rig.ask.prompts[1] and ".whl" in rig.ask.prompts[1]
+    assert rig.ran == [] and len(rig.tested) == 1
+    s = load_settings()
+    assert (s.device, s.compute_type, s.model, s.clip_timeout_s) == ("cpu", "int8", SMALL, 240)
