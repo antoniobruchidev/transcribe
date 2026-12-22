@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import unquote, urlparse
 
+from transcribe import launchd
 from transcribe.config import (
     CPU_CLIP_TIMEOUT_S, CPU_MODEL, GPU_CLIP_TIMEOUT_S, GPU_MODEL, Settings, load_settings,
     saved_keys, save_settings, valid_clip_timeout,
@@ -112,16 +113,21 @@ def _systemd_quoted(value: str) -> str:
     return value
 
 
-def _unit_environment() -> str:
-    lines = ""
+def _service_environment() -> dict[str, str]:
+    found = {}
     for name in UNIT_ENVIRONMENT:
         value = os.environ.get(name)
         if not value:
             continue
         if name.startswith("HF_"):  # as huggingface_hub reads them
             value = os.path.expanduser(os.path.expandvars(value))
-        lines += f'Environment="{name}={_systemd_quoted(os.path.abspath(value))}"\n'
-    return lines
+        found[name] = os.path.abspath(value)
+    return found
+
+
+def _unit_environment() -> str:
+    return "".join(f'Environment="{name}={_systemd_quoted(value)}"\n'
+                   for name, value in _service_environment().items())
 
 
 def _unit_text(executable: str) -> str:
@@ -169,11 +175,11 @@ def _free_backup(unit: Path) -> Path:
     return backup
 
 
-def _write_unit(unit: Path, text: str, say: Callable[[str], None]) -> None:
+def _write_unit(unit: Path, content: bytes, say: Callable[[str], None]) -> None:
     """Write the unit, first saving a different or linked one."""
     unit.parent.mkdir(parents=True, exist_ok=True)
     link = unit.is_symlink()
-    if link or (unit.exists() and unit.read_bytes() != text.encode()):
+    if link or (unit.exists() and unit.read_bytes() != content):
         backup = _free_backup(unit)
         if link:
             unit.rename(backup)  # keeps the link; its target is never written
@@ -181,7 +187,7 @@ def _write_unit(unit: Path, text: str, say: Callable[[str], None]) -> None:
             shutil.copy2(unit, backup)
         what = "was a link" if link else "differs from the new one"
         say(f"The earlier {unit.name} {what}; it is saved as {backup}.")
-    unit.write_text(text)
+    unit.write_bytes(content)
 
 
 def health_url(settings: Settings) -> str:
@@ -283,7 +289,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
               service: bool = False,
               health: Callable[[Settings], dict | None] = probe_health,
               sleep: Callable[[float], None] = time.sleep,
-              clock: Callable[[], float] = time.monotonic) -> int:
+              clock: Callable[[], float] = time.monotonic,
+              platform: str = sys.platform) -> int:
     saved = settings = load_settings()
     keys = saved_keys()
     executable = _executable()
@@ -358,14 +365,25 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             return 1
     say("Test transcription succeeded.")
 
-    if service or ask("Install a systemd user unit? [y/N]: ").strip().lower() in ("y", "yes"):
-        unit = Path.home() / ".config" / "systemd" / "user" / "transcribe.service"
-        _write_unit(unit, _unit_text(executable), say)
+    mac = platform == "darwin"
+    question = ("Start transcribe when you log in (launchd)?" if mac
+                else "Install a systemd user unit?")
+    if service or ask(f"{question} [y/N]: ").strip().lower() in ("y", "yes"):
+        if mac:
+            unit = launchd.plist_path()
+            launchd.log_path().parent.mkdir(parents=True, exist_ok=True)
+            content = launchd.plist_bytes(executable, _service_environment())
+            start_hint = f'launchctl bootstrap gui/$(id -u) "{unit}"'
+        else:
+            unit = Path.home() / ".config" / "systemd" / "user" / "transcribe.service"
+            content = _unit_text(executable).encode()
+            start_hint = START_HINT
+        _write_unit(unit, content, say)
         if service:
             say(f"Wrote {unit}.")
             return (_start_service(runner, say)
                     or _check_running(settings, say, health, sleep, clock))
-        say(f"Wrote {unit}. Start it with: {START_HINT}")
+        say(f"Wrote {unit}. Start it with: {start_hint}")
     return 0
 
 

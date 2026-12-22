@@ -88,7 +88,8 @@ class Rig:
         return run_setup(self.ask, self.say, self.runner, self.downloader, self.tester,
                          detect_gpu=lambda: self.detect, capture=self.capture,
                          source=lambda: self.source, health=self.health,
-                         sleep=self.sleep, clock=lambda: self.now, **kw)
+                         sleep=self.sleep, clock=lambda: self.now,
+                         platform=kw.pop("platform", "linux"), **kw)
 
     def health(self, settings):
         self.probed.append(settings)
