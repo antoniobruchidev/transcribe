@@ -103,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--tls-key")
         if name == "setup":
             p.add_argument("--service", action="store_true",
-                           help="write and enable the systemd user unit without asking")
+                           help="also install and start the background service (systemd or launchd)")
         if name == "download":
             p.add_argument("model", nargs="?")
         if name == "token":

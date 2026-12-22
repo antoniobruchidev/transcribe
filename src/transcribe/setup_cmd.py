@@ -34,7 +34,8 @@ START_HINT = "systemctl --user enable --now transcribe"
 # restart, so a service that already runs picks up the new unit and config
 SERVICE_STEPS = (["daemon-reload"], ["enable", "transcribe"], ["restart", "transcribe"])
 HEALTH_WAIT_S = 60
-LOG_HINT = "See why with: journalctl --user -u transcribe"
+LOG_COMMAND = "journalctl --user -u transcribe"
+BOOT_NOTE = 'To start it at boot before you log in: loginctl enable-linger "$USER"'
 # what setup ran with and the service must see too; never a token
 UNIT_ENVIRONMENT = ("TRANSCRIBE_CONFIG_DIR", "HF_HOME", "HF_HUB_CACHE")
 
@@ -218,35 +219,36 @@ def probe_health(settings: Settings) -> dict | None:
 
 def _check_running(settings: Settings, say: Callable[[str], None],
                    health: Callable[[Settings], dict | None],
-                   sleep: Callable[[float], None], clock: Callable[[], float]) -> int:
-    """`systemctl restart` succeeds even if `serve` exits at once, so ask the
+                   sleep: Callable[[float], None], clock: Callable[[], float],
+                   log_command: str, start_note: str) -> int:
+    """systemctl and launchctl succeed even if `serve` exits at once, so ask the
     service itself."""
     url = health_url(settings)
-    boot = 'To start it at boot before you log in: loginctl enable-linger "$USER"'
+    log_hint = f"See why with: {log_command}"
     deadline = clock() + HEALTH_WAIT_S
     while True:
         answer = health(settings)
         model = answer.get("model") if answer else None
         if model is not None:
             if model != settings.model:
-                say(f"Another service answers at {url}, with model {model}. {LOG_HINT}")
+                say(f"Another service answers at {url}, with model {model}. {log_hint}")
                 return 1
             if not answer.get("ok"):
-                say(f"The service failed: {answer.get('error', 'no reason given')}. {LOG_HINT}")
+                say(f"The service failed: {answer.get('error', 'no reason given')}. {log_hint}")
                 return 1
             if answer.get("loaded"):
                 say(f"transcribe is running with {model} at {url}.")
-                say(boot)
+                say(start_note)
                 return 0
         if clock() >= deadline:
             break
         sleep(1)
     if model is not None:
         say(f"The service answers at {url}, but {model} is still loading. "
-            "Follow it with: journalctl --user -u transcribe")
-        say(boot)
+            f"Follow it with: {log_command}")
+        say(start_note)
         return 0
-    say(f"The service was restarted, but nothing answers at {url}. {LOG_HINT}")
+    say(f"The service was restarted, but nothing answers at {url}. {log_hint}")
     return 1
 
 
@@ -381,8 +383,13 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
         _write_unit(unit, content, say)
         if service:
             say(f"Wrote {unit}.")
-            return (_start_service(runner, say)
-                    or _check_running(settings, say, health, sleep, clock))
+            if mac:
+                started = launchd.start(capture, say, sleep, clock)
+                texts = (launchd.LOG_COMMAND, "It starts when you log in.")
+            else:
+                started = _start_service(runner, say)
+                texts = (LOG_COMMAND, BOOT_NOTE)
+            return started or _check_running(settings, say, health, sleep, clock, *texts)
         say(f"Wrote {unit}. Start it with: {start_hint}")
     return 0
 

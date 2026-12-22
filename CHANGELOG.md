@@ -5,6 +5,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- On a Mac, `transcribe setup` can run transcribe as a background service that starts when you log in, and `setup --service` starts it right away.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

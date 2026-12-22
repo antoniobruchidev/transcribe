@@ -7,7 +7,8 @@ five copies of a multi-gigabyte model in memory.
 - OpenAI-compatible clip endpoint: `POST /v1/audio/transcriptions`
 - Live streaming over a WebSocket with partial and final text: see
   [docs/stream-protocol.md](docs/stream-protocol.md)
-- One token per app, TLS for use over a tailnet, optional systemd user unit
+- One token per app, TLS for use over a tailnet, optional background
+  service (systemd or launchd)
 - Runs on CPU, NVIDIA (CUDA) or AMD (ROCm) through faster-whisper
 
 Audio and transcripts are never logged or written to disk. Logs name the app,
@@ -15,7 +16,7 @@ the route, the duration and the status, nothing else.
 
 ## Requirements
 
-- Linux. macOS should work on CPU; it isn't tested.
+- Linux. macOS should work on CPU, with a launchd service; it isn't tested yet.
 - Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/) to install it.
 - With a GPU the default model is `large-v3`: about 3 GB of disk, and a few GB
   of RAM or GPU memory while it runs. On the CPU the default is `small`: about
@@ -77,9 +78,10 @@ The walkthrough asks for:
    a **self-test** in the installed environment, so a build or a missing
    library that cannot load the model on your GPU is caught here and not on
    the first request.
-6. It offers to write a systemd user unit (see below).
+6. It offers to write a background service: a systemd user unit on Linux, a
+   launchd agent on macOS (see below).
 
-`transcribe setup --service` asks the same questions except the last (so it
+On Linux, `transcribe setup --service` asks the same questions except the last (so it
 needs a terminal too): it writes
 the unit and then runs `systemctl --user daemon-reload`, `enable transcribe` and
 `restart transcribe` itself, so a service that was already running picks up the
@@ -95,6 +97,9 @@ set when you run setup, so the service reads the same files. No token is written
 If a unit file of yours is there already and differs from the one setup writes
 (or is a symlink), setup first saves it as `transcribe.service.bak` (then
 `.bak.1`, and so on) and says where.
+
+On macOS `setup --service` does the same with a launchd agent and `launchctl`:
+see [launchd](#launchd-macos).
 
 `transcribe download [model]` fetches a model on its own. `serve` runs fully
 offline and refuses to start when the model is missing, naming this command.
@@ -162,6 +167,24 @@ journalctl --user -u transcribe    # its log
 
 The service reads the config when it starts. `setup --service` restarts it; after
 a plain `transcribe setup`, run `systemctl --user restart transcribe` yourself.
+
+### launchd (macOS)
+
+`transcribe setup` can write
+`~/Library/LaunchAgents/io.github.antoniobruchidev.transcribe.plist`, and
+`transcribe setup --service` also (re)starts it and checks that it answers. Run
+it while you are logged in on the Mac's desktop. The service starts when you log
+in, not at boot, and restarts if it crashes. An earlier file that differs is
+saved next to it as `.plist.bak`.
+
+```sh
+launchctl kickstart -k gui/$(id -u)/io.github.antoniobruchidev.transcribe   # restart
+launchctl bootout gui/$(id -u)/io.github.antoniobruchidev.transcribe        # stop until next login
+tail -f ~/Library/Logs/transcribe.log                                       # its log
+```
+
+macOS does not rotate that log; delete it when it grows too big, then restart
+the service.
 
 ## Transcribe a clip
 
