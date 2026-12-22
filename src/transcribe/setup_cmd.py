@@ -375,7 +375,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             unit = launchd.plist_path()
             launchd.log_path().parent.mkdir(parents=True, exist_ok=True)
             content = launchd.plist_bytes(executable, _service_environment())
-            start_hint = f'launchctl bootstrap gui/$(id -u) "{unit}"'
+            start_hint = (f'launchctl bootstrap gui/$(id -u) "{unit}"\n'
+                          "If it is already running, use: transcribe setup --service")
         else:
             unit = Path.home() / ".config" / "systemd" / "user" / "transcribe.service"
             content = _unit_text(executable).encode()

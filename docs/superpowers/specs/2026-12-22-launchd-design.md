@@ -25,6 +25,8 @@ log rotation. Linux behaviour does not change.
 - Keys: `Label`; `ProgramArguments` (`<program> serve`); `RunAtLoad`;
   `KeepAlive` = `{SuccessfulExit: false}`, like `Restart=on-failure`;
   `ProcessType` = `Interactive`, so macOS does not throttle live transcription;
+  `ExitTimeOut` = 10 seconds, so a service busy with a clip is gone before the
+  15 seconds allowed for the restart end;
   `StandardOutPath` and `StandardErrorPath` = `~/Library/Logs/transcribe.log`;
   `EnvironmentVariables` with the same three folders the unit carries, if set.
 - Start, in the `gui/<uid>` domain: `bootout` (fails when nothing is loaded;

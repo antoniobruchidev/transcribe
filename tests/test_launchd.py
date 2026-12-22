@@ -31,10 +31,16 @@ def test_plist_keys(home):
         "Label": NAME,
         "ProgramArguments": ["/a b/R&D <x>/transcribe", "serve"],
         "RunAtLoad": True, "KeepAlive": {"SuccessfulExit": False},
-        "ProcessType": "Interactive",
+        "ProcessType": "Interactive", "ExitTimeOut": 10,
         "StandardOutPath": log, "StandardErrorPath": log,
         "EnvironmentVariables": {"HF_HOME": "/m & n"},
     }
+
+
+def test_a_busy_service_is_gone_before_the_restart_gives_up(home):
+    # a running decode is not interrupted: launchd kills the process after ExitTimeOut
+    agent_ = plistlib.loads(launchd.plist_bytes("/t", {}))
+    assert agent_["ExitTimeOut"] < launchd.BOOTSTRAP_WAIT_S
 
 
 def test_no_environment_key_when_empty(home):
@@ -48,6 +54,8 @@ def test_setup_on_a_mac_offers_a_launch_agent(home):
     assert not (home / ".config/systemd").exists()
     assert rig.ask.prompts[-1] == "Start transcribe when you log in (launchd)? [y/N]: "
     assert f'launchctl bootstrap gui/$(id -u) "{agent(home)}"' in rig.said[-1]
+    # bootstrap fails on a loaded agent, so the hint says what to do then
+    assert "If it is already running, use: transcribe setup --service" in rig.said[-1]
     assert rig.ran == []
 
 

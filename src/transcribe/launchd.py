@@ -28,6 +28,8 @@ def plist_bytes(executable: str, environment: dict[str, str]) -> bytes:
         "RunAtLoad": True,
         "KeepAlive": {"SuccessfulExit": False},  # as Restart=on-failure
         "ProcessType": "Interactive",  # else macOS throttles live transcription
+        # a clip being transcribed holds up the exit; below BOOTSTRAP_WAIT_S
+        "ExitTimeOut": 10,
         "StandardOutPath": str(log_path()),
         "StandardErrorPath": str(log_path()),
     }
