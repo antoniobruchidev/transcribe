@@ -16,7 +16,7 @@ All notable changes to this project are documented here. The format follows
 - A separate token for each app, which can be listed and revoked.
 - HTTPS for use over a tailnet, either behind Tailscale or with your own certificate.
 - An optional systemd user service.
-- `transcribe setup --service` installs and starts the service without asking.
+- `transcribe setup --service` installs and (re)starts the service without asking, and keeps a copy of a unit file you had edited.
 - Limits on clip size, waiting time, queued clips and open streams, so one app cannot starve the rest.
 
 ### Changed

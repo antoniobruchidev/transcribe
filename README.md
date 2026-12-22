@@ -79,9 +79,14 @@ The walkthrough asks for:
 6. It offers to write a systemd user unit (see below).
 
 `transcribe setup --service` asks the same questions except the last: it writes
-the unit and runs `systemctl --user enable --now transcribe` itself. It does not
-turn on lingering. If `systemctl` fails, setup exits with an error; the config
-and the model are already saved.
+the unit and then runs `systemctl --user daemon-reload`, `enable transcribe` and
+`restart transcribe` itself, so a service that was already running picks up the
+new settings. It does not turn on lingering. If `systemctl` fails, setup exits
+with an error; the config and the model are already saved.
+
+If a unit file of yours is there already and differs from the one setup writes
+(or is a symlink), setup first saves it as `transcribe.service.bak` (then
+`.bak.1`, and so on) and says where.
 
 `transcribe download [model]` fetches a model on its own. `serve` runs fully
 offline and refuses to start when the model is missing, naming this command.
@@ -138,7 +143,7 @@ Binding anything other than loopback without both `--tls-cert` and
 ### systemd
 
 `transcribe setup` can write `~/.config/systemd/user/transcribe.service`, and
-`transcribe setup --service` also enables and starts it. To start it by hand,
+`transcribe setup --service` also enables and (re)starts it. To start it by hand,
 now and at every boot, even before you log in:
 
 ```sh
@@ -147,8 +152,8 @@ loginctl enable-linger "$USER"     # start user services at boot, without a logi
 journalctl --user -u transcribe    # its log
 ```
 
-The service reads the config when it starts. After running setup again, restart
-it with `systemctl --user restart transcribe`.
+The service reads the config when it starts. `setup --service` restarts it; after
+a plain `transcribe setup`, run `systemctl --user restart transcribe` yourself.
 
 ## Transcribe a clip
 
@@ -194,8 +199,8 @@ needs `websockets>=14`.
 | Stream audio buffer | 30 s | oldest words are committed and cut |
 
 `clip_timeout_s` is set in `config.json` and must be a positive number of
-seconds. Setup writes the value for your device and keeps one you changed
-yourself. A config without it uses 120 s.
+seconds. Setup writes the value for your device (240 or 120) and keeps
+any other value. A config without it uses 120 s.
 
 ## Use it with eyeball
 

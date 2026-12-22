@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,9 @@ NVIDIA_LIBS = ("NVIDIA needs the CUDA 12 cuBLAS library and cuDNN 9 installed on
                "(see https://github.com/SYSTRAN/faster-whisper#gpu).")
 LANGUAGES = ("it", "en", "es", "fr", "de", "pt")
 DEVICES = ("cpu", "nvidia", "amd")
-ENABLE_UNIT = ["systemctl", "--user", "enable", "--now", "transcribe"]
+START_HINT = "systemctl --user enable --now transcribe"
+# restart, so a service that already runs picks up the new unit and config
+SERVICE_STEPS = (["daemon-reload"], ["enable", "transcribe"], ["restart", "transcribe"])
 
 
 def detect_gpu() -> str:
@@ -65,8 +68,12 @@ def install_source() -> str:
 
 
 def _executable() -> str:
+    """The program running now, else the first `transcribe` on PATH."""
+    running = Path(sys.argv[0]).resolve()
+    if running.name == "transcribe" and running.is_file() and os.access(running, os.X_OK):
+        return str(running)
     found = shutil.which("transcribe")
-    return found if found else str(Path(sys.argv[0]).resolve())
+    return found if found else str(running)
 
 
 def _choose(ask, prompt: str, default: str, valid: Callable[[str], bool]) -> str:
@@ -113,25 +120,50 @@ def _suggested_model(saved: Settings, keys: set[str], device: str) -> str:
 
 
 def _suggested_clip_timeout(saved: Settings, device: str) -> float:
-    """The device's default, unless someone set a time of their own."""
+    """Any other value than the two defaults is kept, else the device's default."""
     value = saved.clip_timeout_s
     if valid_clip_timeout(value) and value not in (CPU_CLIP_TIMEOUT_S, GPU_CLIP_TIMEOUT_S):
         return value
     return CPU_CLIP_TIMEOUT_S if device == "cpu" else GPU_CLIP_TIMEOUT_S
 
 
-def _enable_unit(runner: Callable[[list[str]], int], say: Callable[[str], None]) -> int:
-    command = " ".join(ENABLE_UNIT)
-    try:
-        rc = runner(ENABLE_UNIT)
-    except OSError as e:
-        say(f"`{command}` failed: {e}. The config and model are saved.")
-        return 1
-    if rc != 0:
-        say(f"`{command}` failed (exit {rc}). The config and model are saved.")
-        return 1
-    say('Service enabled. To start it at boot before you log in: loginctl enable-linger "$USER" '
-        "(if it was already running: systemctl --user restart transcribe).")
+def _free_backup(unit: Path) -> Path:
+    backup, n = unit.with_name(unit.name + ".bak"), 0
+    while os.path.lexists(backup):
+        n += 1
+        backup = unit.with_name(f"{unit.name}.bak.{n}")
+    return backup
+
+
+def _write_unit(unit: Path, text: str, say: Callable[[str], None]) -> None:
+    """Write the unit, first saving one that the person changed or linked."""
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    link = unit.is_symlink()
+    if link or (unit.exists() and unit.read_bytes() != text.encode()):
+        backup = _free_backup(unit)
+        if link:
+            unit.rename(backup)  # keeps the link; its target is never written
+        else:
+            shutil.copy2(unit, backup)
+        say(f"The earlier {unit.name} had changes of its own; it is saved as {backup}.")
+    unit.write_text(text)
+
+
+def _start_service(runner: Callable[[list[str]], int], say: Callable[[str], None]) -> int:
+    for step in SERVICE_STEPS:
+        cmd = ["systemctl", "--user", *step]
+        failed = f"`{' '.join(cmd)}` failed"
+        try:
+            rc = runner(cmd)
+        except OSError as e:
+            say(f"{failed}: {e}. The config and model are saved.")
+            return 1
+        if rc != 0:
+            say(f"{failed} (exit {rc}). The config and model are saved. If there is no user "
+                "session here, run setup again from a normal login on this computer.")
+            return 1
+    say('Service enabled and started. To start it at boot before you log in: '
+        'loginctl enable-linger "$USER"')
     return 0
 
 
@@ -214,12 +246,11 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
 
     if service or ask("Install a systemd user unit? [y/N]: ").strip().lower() in ("y", "yes"):
         unit = Path.home() / ".config" / "systemd" / "user" / "transcribe.service"
-        unit.parent.mkdir(parents=True, exist_ok=True)
-        unit.write_text(_unit_text(executable))
+        _write_unit(unit, _unit_text(executable), say)
         if service:
             say(f"Wrote {unit}.")
-            return _enable_unit(runner, say)
-        say(f"Wrote {unit}. Start it with: {' '.join(ENABLE_UNIT)}")
+            return _start_service(runner, say)
+        say(f"Wrote {unit}. Start it with: {START_HINT}")
     return 0
 
 

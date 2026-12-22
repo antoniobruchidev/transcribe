@@ -4,12 +4,15 @@ from pathlib import Path
 
 import pytest
 
+from transcribe import setup_cmd
 from transcribe.config import Settings, load_settings, save_settings
 from transcribe.setup_cmd import install_source, run_download, run_setup, source_from_direct_url
 
 SMALL = "Systran/faster-whisper-small"
 LARGE = "Systran/faster-whisper-large-v3"
-ENABLE = ["systemctl", "--user", "enable", "--now", "transcribe"]
+SERVICE = [["systemctl", "--user", "daemon-reload"],
+           ["systemctl", "--user", "enable", "transcribe"],
+           ["systemctl", "--user", "restart", "transcribe"]]
 RULE = "A clip recognised as anything other than {} is transcribed again in English."
 
 
@@ -39,6 +42,7 @@ class Rig:
         self.selftest_rc = 0
         self.source = "git+https://example.invalid/transcribe@abc123"
         self.runner_raises = None
+        self.fail_on = None
         self.capture_raises = None
         self.download_raises = None
 
@@ -51,6 +55,8 @@ class Rig:
             raise self.runner_raises
         if cmd[-1] == "selftest":
             return self.selftest_rc
+        if self.fail_on is not None:
+            return 1 if self.fail_on in cmd else 0
         return self.runner_rc
 
     def downloader(self, model):
@@ -414,21 +420,125 @@ def test_service_writes_and_enables_the_unit_without_asking(home):
     rig = Rig("cpu", "en", "", "")  # no answer left for a unit question
     assert rig.run(service=True) == 0
     assert (home / ".config/systemd/user/transcribe.service").exists()
-    assert rig.ran == [ENABLE]
+    assert rig.ran == SERVICE
     assert not any("unit" in p for p in rig.ask.prompts)
     assert len([t for t in rig.said if "loginctl enable-linger" in t]) == 1
 
 
-@pytest.mark.parametrize("failure", ["exit code", "no systemctl"])
-def test_service_reports_a_systemctl_failure_after_saving(failure):
-    rig = Rig("cpu", "en", "", "", runner_rc=1 if failure == "exit code" else 0)
-    if failure == "no systemctl":
-        rig.runner_raises = FileNotFoundError(2, "No such file or directory", "systemctl")
+@pytest.mark.parametrize("step", [0, 1, 2], ids=["daemon-reload", "enable", "restart"])
+def test_service_reports_a_systemctl_failure_after_saving(step):
+    rig = Rig("cpu", "en", "", "")
+    rig.fail_on = SERVICE[step][2]
     assert rig.run(service=True) == 1
+    assert rig.ran == SERVICE[:step + 1]  # stops at the first failure
     assert load_settings().model == SMALL and rig.downloaded == [SMALL]
-    assert "systemctl --user enable --now transcribe" in rig.said[-1]
-    assert "failed" in rig.said[-1]
+    line = rig.said[-1]
+    assert f"`{' '.join(SERVICE[step])}` failed" in line and "saved" in line
+    assert "run setup again from a normal login on this computer" in line
     assert not any("enable-linger" in t for t in rig.said)
+
+
+def test_service_without_systemctl_is_a_clear_error():
+    rig = Rig("cpu", "en", "", "")
+    rig.runner_raises = FileNotFoundError(2, "No such file or directory", "systemctl")
+    assert rig.run(service=True) == 1
+    assert "`systemctl --user daemon-reload` failed" in rig.said[-1]
+    assert load_settings().model == SMALL
+
+
+def unit_dir(home):
+    d = home / ".config/systemd/user"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def service_run(service=True):
+    answers = ("cpu", "en", "", "") if service else ("cpu", "en", "", "", "y")
+    rig = Rig(*answers)
+    assert rig.run(service=service) == 0
+    return rig
+
+
+def backup_lines(rig):
+    return [t for t in rig.said if ".bak" in t]
+
+
+MINE = "[Service]\nExecStart=/opt/transcribe serve --host 0.0.0.0\nEnvironment=A=b\n"
+
+
+@pytest.mark.parametrize("service", [True, False])
+def test_an_edited_unit_is_backed_up_before_it_is_replaced(home, service):
+    d = unit_dir(home)
+    (d / "transcribe.service").write_text(MINE)
+    rig = service_run(service)
+    assert (d / "transcribe.service.bak").read_text() == MINE
+    assert "Description=transcribe" in (d / "transcribe.service").read_text()
+    assert len(backup_lines(rig)) == 1
+    assert str(d / "transcribe.service.bak") in backup_lines(rig)[0]
+    assert "changes" in backup_lines(rig)[0]
+
+
+def test_an_identical_unit_gets_no_backup(home):
+    service_run()
+    rig = service_run()
+    assert sorted(p.name for p in unit_dir(home).iterdir()) == ["transcribe.service"]
+    assert backup_lines(rig) == []
+
+
+def test_a_backup_is_never_overwritten(home):
+    d = unit_dir(home)
+    (d / "transcribe.service.bak").write_text("first")
+    (d / "transcribe.service.bak.1").symlink_to(d / "gone")  # dangling, still taken
+    (d / "transcribe.service").write_text(MINE)
+    rig = service_run()
+    assert (d / "transcribe.service.bak").read_text() == "first"
+    assert (d / "transcribe.service.bak.1").is_symlink()
+    assert (d / "transcribe.service.bak.2").read_text() == MINE
+    assert str(d / "transcribe.service.bak.2") in backup_lines(rig)[0]
+
+
+@pytest.mark.parametrize("target_text", ["identical", MINE, None], ids=["same", "edited", "dangling"])
+def test_a_symlinked_unit_is_saved_and_never_written_through(home, tmp_path, target_text):
+    d = unit_dir(home)
+    unit = d / "transcribe.service"
+    target = tmp_path / "my.service"
+    if target_text == "identical":
+        service_run()
+        target_text = unit.read_text()
+        unit.unlink()
+    if target_text is not None:
+        target.write_text(target_text)
+    unit.symlink_to(target)
+    rig = service_run()
+    saved = d / "transcribe.service.bak"
+    assert saved.is_symlink() and saved.readlink() == target
+    assert not unit.is_symlink() and "Description=transcribe" in unit.read_text()
+    assert (target.read_text() if target.exists() else None) == target_text
+    assert len(backup_lines(rig)) == 1
+
+
+def executable(path, mode=0o755):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\n")
+    path.chmod(mode)
+    return path
+
+
+@pytest.mark.parametrize("name, mode, running_wins", [
+    ("transcribe", 0o755, True),
+    ("transcribe", 0o644, False),
+    ("pytest", 0o755, False),
+])
+def test_the_unit_runs_the_running_program_before_path(tmp_path, monkeypatch, name, mode,
+                                                       running_wins):
+    running = executable(tmp_path / "venv" / name, mode)
+    link = tmp_path / "link" / name
+    link.parent.mkdir()
+    link.symlink_to(running)
+    on_path = executable(tmp_path / "path" / "transcribe")
+    monkeypatch.setenv("PATH", str(on_path.parent))
+    monkeypatch.setattr("sys.argv", [str(link), "setup"])
+    assert setup_cmd._executable() == str(running if running_wins else on_path)
 
 
 def test_service_is_not_enabled_after_a_failed_selftest(home):
