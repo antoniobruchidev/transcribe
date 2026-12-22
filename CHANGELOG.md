@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-22
+
 ### Added
 
 - `transcribe setup --service` asks the usual setup questions, then installs and (re)starts the service itself, checks that it answers, and keeps a copy of a unit file that differs from the new one.
@@ -35,5 +37,6 @@ All notable changes to this project are documented here. The format follows
 - An optional systemd user service.
 - Limits on clip size, waiting time, queued clips and open streams, so one app cannot starve the rest.
 
-[Unreleased]: https://github.com/antoniobruchidev/transcribe/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/antoniobruchidev/transcribe/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/antoniobruchidev/transcribe/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/antoniobruchidev/transcribe/releases/tag/v0.1.0
