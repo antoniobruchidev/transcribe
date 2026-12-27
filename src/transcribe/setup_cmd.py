@@ -382,6 +382,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             content = _unit_text(executable).encode()
             start_hint = START_HINT
         _write_unit(unit, content, say)
+        if mac:
+            unit.chmod(0o644)  # launchctl refuses a file that others can write to
         if service:
             say(f"Wrote {unit}.")
             if mac:

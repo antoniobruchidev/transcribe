@@ -16,7 +16,8 @@ the route, the duration and the status, nothing else.
 
 ## Requirements
 
-- Linux. macOS should work on CPU, with a launchd service; it isn't tested yet.
+- Linux, or macOS on the CPU. The Mac side is tested on an Apple M2 with 8 GB of
+  memory, where `small` transcribes a minute of speech in about 9 seconds.
 - Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/) to install it.
 - With a GPU the default model is `large-v3`: about 3 GB of disk, and a few GB
   of RAM or GPU memory while it runs. On the CPU the default is `small`: about
@@ -175,16 +176,20 @@ a plain `transcribe setup`, run `systemctl --user restart transcribe` yourself.
 `transcribe setup --service` also (re)starts it and checks that it answers. Run
 it while you are logged in on the Mac's desktop. The service starts when you log
 in, not at boot, and restarts if it crashes. An earlier file that differs is
-saved next to it as `.plist.bak`.
+saved next to it as `.plist.bak`. After a plain `transcribe setup`, restart a
+service that already runs yourself.
 
 ```sh
 launchctl kickstart -k gui/$(id -u)/io.github.antoniobruchidev.transcribe   # restart
 launchctl bootout gui/$(id -u)/io.github.antoniobruchidev.transcribe        # stop until next login
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.antoniobruchidev.transcribe.plist   # start again
 tail -f ~/Library/Logs/transcribe.log                                       # its log
 ```
 
 macOS does not rotate that log; delete it when it grows too big, then restart
-the service.
+the service. A service that can't start (a missing model, a port in use) is tried
+again about every 10 seconds and writes to the log each time, so stop it with
+`bootout` until you have fixed the cause.
 
 ## Transcribe a clip
 

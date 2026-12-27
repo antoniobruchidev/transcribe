@@ -70,6 +70,19 @@ def test_the_agent_keeps_the_folders_and_no_token(home, tmp_path, monkeypatch):
     assert b"hf_secret" not in raw and b"TOKEN" not in raw
 
 
+def test_launchd_accepts_the_agent_whatever_the_umask(home):
+    # launchctl refuses a file that others can write to
+    old = os.umask(0o002)
+    try:
+        mac_run()
+        assert agent(home).stat().st_mode & 0o777 == 0o644
+        agent(home).chmod(0o666)
+        mac_run()
+    finally:
+        os.umask(old)
+    assert agent(home).stat().st_mode & 0o777 == 0o644
+
+
 def test_a_different_agent_is_backed_up_and_an_identical_one_is_not(home):
     agent(home).parent.mkdir(parents=True)
     agent(home).write_bytes(b"mine")
@@ -126,14 +139,17 @@ def test_nothing_loaded_yet():
 def test_bootstrap_is_retried_while_the_old_service_stops():
     ctl = Launchctl(bootstrap=2)
     assert ctl.start() == 0
-    assert ctl.now == 2 and ctl.said == []
+    assert ctl.now == 2
+    [line] = ctl.said  # once, not at every try
+    assert "up to 15 seconds" in line
 
 
 def test_bootstrap_gives_up():
     ctl = Launchctl(bootstrap=-1)
     assert ctl.start() == 1
     assert ctl.now == launchd.BOOTSTRAP_WAIT_S == 15
-    [line] = ctl.said
+    _waiting, line = ctl.said
+    assert "The service is not running now" in line
     assert "Bootstrap failed: 125" in line and "launchctl bootstrap" in line
     assert "The config and model are saved" in line
     assert "log in on this Mac's desktop" in line
@@ -148,6 +164,8 @@ def test_enable_failure_and_missing_launchctl(ctl, command):
     assert "bootstrap" not in ctl.ran()
     [line] = ctl.said
     assert command in line and "The config and model are saved" in line
+    # only true once bootout ran
+    assert ("The service is not running now" in line) == (not ctl.missing)
 
 
 def test_setup_service_on_a_mac(home):
