@@ -46,8 +46,9 @@ not. `float32` was slower and made the same mistakes.
 - `pyproject.toml` requires `ctranslate2>=4.9.4` on Apple Silicon only. Linux
   keeps its own builds, such as the ROCm wheel.
 - `/healthz`, the service file and the API do not change.
-- README: the device, the measured speed, and that `turbo` can be typed as the
-  model but is slower, too slow for live dictation on an M2, and has the
+- README: the device, the measured speed, and that `turbo`
+  (`mobiuslabsgmbh/faster-whisper-large-v3-turbo`) can be typed as the model but is
+  slower, too slow for live dictation on an M2, and has the
   problems above. One line in the changelog.
 
 ## Checks

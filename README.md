@@ -21,8 +21,8 @@ the route, the duration and the status, nothing else.
   where `small` transcribes a minute of speech in about 9 seconds on the CPU and
   5 on the GPU.
 - Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/) to install it.
-- With a GPU the default model is `large-v3`: about 3 GB of disk, and a few GB
-  of RAM or GPU memory while it runs. On the CPU the default is `small`: about
+- With an NVIDIA or AMD GPU the default model is `large-v3`: about 3 GB of disk, and a few GB
+  of RAM or GPU memory while it runs. On the CPU or an Apple GPU it is `small`: about
   500 MB of disk, and much less memory.
 - Optional: an NVIDIA GPU with CUDA 12, or an AMD GPU with ROCm 7 (see
   [Setup](#setup)). Without one it runs on the CPU, slower.
@@ -116,11 +116,11 @@ On an Apple Silicon Mac, answer `apple` at the device question. Setup suggests
 have chosen `apple`, it suggests that. To go back, run setup again and choose
 `cpu`. The Python that runs transcribe must be an Apple Silicon one too.
 
-On an M2 with 8 GB, `small` takes about 1.2 seconds for a 5-second clip. You can
-type `large-v3-turbo` as the model for better text, but there it takes 3.5
-seconds, is too slow for live streams, sometimes adds or changes a word that the
-CPU gets right, and failed once with `IndexError: vector` for a reason we don't
-know.
+On an M2 with 8 GB, `small` takes about 1.2 seconds for a 5-second clip. For
+better text you can type `mobiuslabsgmbh/faster-whisper-large-v3-turbo` as the
+model, but there it takes 3.5 seconds, is too slow for live streams, sometimes
+adds or changes a word that the CPU gets right, and failed once with
+`IndexError: vector` for a reason we don't know.
 
 ## Tokens
 
@@ -245,7 +245,7 @@ needs `websockets>=14`.
 | Limit | Value | When exceeded |
 | --- | --- | --- |
 | Clip size | 25 MB | 413 |
-| Clip time (queue wait plus run) | `clip_timeout_s`: 240 s on CPU, 120 s on GPU | 504 |
+| Clip time (queue wait plus run) | `clip_timeout_s`: 240 s on CPU or Apple GPU, 120 s on NVIDIA or AMD | 504 |
 | Clips waiting | 8 | 503 with `Retry-After: 5` |
 | Open streams | 8 | closed with 1013 |
 | Stream idle (no audio) | 60 s | flushed, then closed with 1000 |

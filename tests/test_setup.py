@@ -813,6 +813,7 @@ def test_cpu_at_the_wheel_question_continues_as_a_cpu_setup(reply):
 
 # -- the Apple GPU ------------------------------------------------------------
 
+TURBO = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 MAC = {"platform": "darwin", "machine": "arm64"}
 
 
@@ -848,7 +849,7 @@ def test_apple_setup():
     assert "run setup again and choose cpu" in line
 
 
-@pytest.mark.parametrize("model", ["", "large-v3-turbo", LARGE])
+@pytest.mark.parametrize("model", ["", TURBO, LARGE])
 @pytest.mark.parametrize("device, saved", [("apple", "mps"), ("cpu", "cpu")])
 def test_enter_through_a_second_mac_setup_changes_nothing(device, saved, model):
     mac_setup(device, model)
@@ -860,7 +861,7 @@ def test_enter_through_a_second_mac_setup_changes_nothing(device, saved, model):
 
 
 @pytest.mark.parametrize("first, second", [("cpu", "apple"), ("apple", "cpu")])
-@pytest.mark.parametrize("model", ["", "large-v3-turbo"])
+@pytest.mark.parametrize("model", ["", TURBO])
 def test_the_model_stays_when_a_mac_changes_device(first, second, model):
     mac_setup(first, model)
     mac_setup(second)
