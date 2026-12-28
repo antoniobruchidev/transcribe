@@ -122,6 +122,10 @@ model, but there it takes 3.5 seconds, is too slow for live streams, sometimes
 adds or changes a word that the CPU gets right, and failed once with
 `IndexError: vector` for a reason we don't know.
 
+In a 15-minute test with `small`, every clip gave the same text each time and
+nothing failed. Live streams usually finished about 1.5 seconds after the last
+word, but one of ten went 20 seconds without an update.
+
 ## Tokens
 
 Every route except `GET /healthz` needs a token. Create one per app:
