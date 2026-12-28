@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from transcribe.engine import FasterWhisperEngine, Guess
 
@@ -22,18 +23,27 @@ def test_detect_silence_is_empty_without_asking_the_model():
 def test_guess_on_silence():
     engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
     engine._model = StubModel()
-    assert engine.guess(np.zeros(16000, np.float32)) == Guess("", 0.0, 0.0)
+    assert engine.guess(np.zeros(16000, np.float32)) == Guess("", 0.0, 0.0, 0.0)
 
 
-def test_guess_counts_only_speech(monkeypatch):
-    # ten seconds of audio in which the voice detector hears 0.5 + 1 seconds
-    monkeypatch.setattr("faster_whisper.vad.get_speech_timestamps", lambda audio: [
-        {"start": 80000, "end": 88000}, {"start": 100000, "end": 116000}])
+@pytest.mark.parametrize("spoken, total, speech_s, pause_s", [
+    ([(6.0, 7.0)], 7.0, 1.0, 0.0),  # a pause first
+    ([(0.0, 0.5), (2.0, 2.5), (4.0, 4.5)], 4.5, 1.5, 0.0),  # pauses between words
+    ([(0.0, 1.0)], 4.0, 1.0, 3.0),  # silence at the end
+])
+def test_guess_counts_only_speech(monkeypatch, spoken, total, speech_s, pause_s):
+    # the real voice detector logic, with scripted probabilities for its model
+    def model(audio, *args, **kwargs):
+        at = np.arange(-(-np.size(audio) // 512)) * 512 / 16000
+        return np.array([0.9 if any(a <= t < b for a, b in spoken) else 0.01 for t in at])
+
+    monkeypatch.setattr("faster_whisper.vad.get_vad_model", lambda: model)
     engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
     engine._model = StubModel()
-    audio = np.zeros(160000, np.float32)
-    assert engine.guess(audio) == Guess("xx", 0.7, 1.5)
-    assert engine.detect(audio) == "xx"
+    guess = engine.guess(np.zeros(int(total * 16000), np.float32))
+    assert (guess.language, guess.probability) == ("xx", 0.7)
+    assert guess.speech_s == pytest.approx(speech_s, abs=0.15)
+    assert guess.pause_s == pytest.approx(pause_s, abs=0.1)
 
 
 class _W:

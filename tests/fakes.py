@@ -29,6 +29,7 @@ class FakeEngine:
         self.language = language
         self.probability = 1.0
         self.speech_s: float | None = None  # None: all of the audio
+        self.pause_s = 0.0
         self.detect_calls: list[np.ndarray] = []
         self.decode_calls: list[DecodeCall] = []
         self.raise_on: Exception | None = None
@@ -49,7 +50,7 @@ class FakeEngine:
         self.detect_calls.append(audio)
         self._gate()
         speech_s = len(audio) / 16000 if self.speech_s is None else self.speech_s
-        return Guess(self.language, self.probability, speech_s)
+        return Guess(self.language, self.probability, speech_s, self.pause_s)
 
     def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
                word_timestamps: bool = False) -> Result:

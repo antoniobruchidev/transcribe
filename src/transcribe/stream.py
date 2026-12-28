@@ -41,6 +41,7 @@ CUT_PAD = 0.3  # most audio kept past a sentence-final word's reported end
 CUT_GAP = 0.05  # least room left before the next word when padding a cut
 SURE = 0.8  # probability at which the fallback language is believed at once
 ENOUGH_SPEECH_S = 5.0  # speech after which the likeliest language is believed
+PAUSE_S = 2.0  # silence after which an unsettled utterance waits no longer
 LANGUAGE = re.compile(r"[a-z]{2,3}")
 _CLOSERS = "\"'»”’)]"
 
@@ -155,25 +156,25 @@ class StreamState:
             guess = engine.guess(self._audio)
             if not guess.language:
                 return None
-            self._language = language = self._settled(guess)
-            self._open = language is None
-            if language is None:
-                leaning = ending and guess.language == self.fallback
-                language = self.fallback if leaning else self.preferred
+            self._language = self._settled(guess, ending or guess.pause_s >= PAUSE_S)
+            self._open = self._language is None
+            language = self._language or self.preferred
             if language != self._decoded_in:
                 self._prev = []  # words heard in another language do not count
             return language
         return self._language
 
-    def _settled(self, guess: Guess) -> str | None:
+    def _settled(self, guess: Guess, complete: bool = False) -> str | None:
         """The language to hold, or None while the evidence is too thin to leave
         the preferred one. Short speech is often taken for some third language,
-        seldom surely for the fallback."""
+        seldom surely for the fallback. ``complete``: waiting brings no more."""
         language = choose(guess.language, self.preferred, self.fallback)
         if (self.preferred is None or language == self.preferred
                 or (guess.language == self.fallback and guess.probability >= SURE)
                 or guess.speech_s >= ENOUGH_SPEECH_S):
             return language
+        if complete:
+            return self.fallback if guess.language == self.fallback else self.preferred
         return None
 
     def _hypothesis(self, engine: Engine, language: str) -> list[_Word]:

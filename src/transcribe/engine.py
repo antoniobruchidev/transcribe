@@ -51,6 +51,7 @@ class Guess:
     language: str  # "" when there is no speech
     probability: float
     speech_s: float  # seconds of speech it rests on, pauses left out
+    pause_s: float  # seconds without speech at the end
 
 
 class Engine(Protocol):
@@ -90,16 +91,19 @@ class FasterWhisperEngine:
         return self.guess(audio).language
 
     def guess(self, audio: np.ndarray) -> Guess:
-        from faster_whisper.vad import get_speech_timestamps
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
 
         # detect_language does not fail on a no-speech clip: it runs the
         # encoder on padding and returns a hallucinated language. Check first.
-        speech = get_speech_timestamps(audio)
-        if not speech:
-            return Guess("", 0.0, 0.0)
+        if not get_speech_timestamps(audio):
+            return Guess("", 0.0, 0.0, 0.0)
         language, probability, _all = self._model.detect_language(audio, vad_filter=True)
-        return Guess(language or "", probability,
-                     sum(s["end"] - s["start"] for s in speech) / 16000)
+        # the default options join words up to 2 s apart and pad them
+        spoken = get_speech_timestamps(
+            audio, VadOptions(min_silence_duration_ms=250, speech_pad_ms=0))
+        speech = sum(s["end"] - s["start"] for s in spoken)
+        pause = len(audio) - spoken[-1]["end"] if spoken else 0
+        return Guess(language or "", probability, speech / 16000, max(pause, 0) / 16000)
 
     def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
                word_timestamps: bool = False) -> Result:

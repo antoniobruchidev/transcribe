@@ -309,6 +309,18 @@ def test_the_stream_ends_while_the_language_is_open(language, decoded, fed):
     assert languages(engine) == ["it", decoded]
 
 
+def test_a_pause_settles_a_short_unclear_utterance():
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["Sì", "Sì", "Sì"])
+    hears(engine, "es", 0.6, 1.0)
+    assert finals(step(s, engine)) == []
+    engine.pause_s = 1.9
+    assert finals(step(s, engine)) == []
+    engine.pause_s = 2.0
+    assert finals(step(s, engine)) == ["Sì"]
+    assert languages(engine) == ["it"] * 3
+
+
 def test_an_overflow_while_the_language_is_open_commits_the_oldest_words():
     s = state(preferred="it", fallback="en", max_buffer_s=3.0)
     engine = scripted(s, ["uno due tre quattro", "quattro cinque"])
