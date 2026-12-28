@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 - On a Mac, `transcribe setup` can run transcribe as a background service that starts when you log in, and `setup --service` starts it right away.
 - On an Apple Silicon Mac you can choose `apple` in `transcribe setup` to transcribe on the GPU, about twice as fast as on the CPU. It is experimental, so setup still suggests the CPU.
 
+### Fixed
+
+- Live dictation no longer turns into English because of an unclear first word: it stays in your preferred language until it is sure of another. In unclear cases the final text can come a few seconds later.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added

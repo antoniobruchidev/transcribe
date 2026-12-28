@@ -239,11 +239,105 @@ def test_italian_then_english_inside_one_segment():
     assert [c.language for c in engine.decode_calls] == ["it", "it", "en", "en"]
 
 
-def test_unrecognised_language_uses_fallback():
+def hears(engine, language, probability=1.0, speech_s=None):
+    engine.language, engine.probability, engine.speech_s = language, probability, speech_s
+
+
+def languages(engine) -> list[str]:
+    return [c.language for c in engine.decode_calls]
+
+
+@pytest.mark.parametrize("language, probability, speech_s, decoded, settled", [
+    ("it", 0.3, 1.0, "it", True),
+    ("en", 0.80, 1.0, "en", True),
+    ("en", 0.79, 1.0, "it", False),
+    ("en", 0.79, 4.9, "it", False),
+    ("en", 0.79, 5.0, "en", True),
+    ("fr", 1.0, 4.9, "it", False),
+    ("fr", 1.0, 5.0, "en", True),
+])
+def test_the_language_needs_good_evidence(language, probability, speech_s, decoded, settled):
     s = state(preferred="it", fallback="en")
-    engine = scripted(s, ["bonjour"], language="fr")
+    engine = scripted(s, ["uno", "uno due"])
+    hears(engine, language, probability, speech_s)
     step(s, engine)
-    assert engine.decode_calls[0].language == "en"
+    step(s, engine)
+    assert languages(engine) == [decoded] * 2
+    assert len(engine.detect_calls) == (1 if settled else 2)
+
+
+def test_only_partials_and_no_cut_while_the_language_is_open():
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["Ciao.", "Ciao. Come", "Ciao. Come va?"])
+    hears(engine, "es", 0.8, 2.0)
+    events = step(s, engine) + step(s, engine) + step(s, engine)
+    assert events == [{"partial": "Ciao."}, {"partial": "Ciao. Come"},
+                      {"partial": "Ciao. Come va?"}]
+    assert s.buffer_start == 0.0 and s.buffer_seconds == 3.0
+
+
+def test_settling_on_the_preferred_language_commits_what_was_agreed():
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["ok allora", "ok allora questo"])
+    hears(engine, "en", 0.58)
+    step(s, engine)
+    hears(engine, "it", 0.55)
+    assert step(s, engine) == [{"final": "ok allora"}, {"partial": "questo"}]
+    assert languages(engine) == ["it", "it"]
+
+
+def test_settling_on_the_fallback_drops_the_provisional_words():
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["ok", "ok let us", "ok let us go"])
+    hears(engine, "en", 0.6)
+    step(s, engine)
+    hears(engine, "en", 0.9)
+    assert finals(step(s, engine)) == []  # "ok" was heard as Italian: not agreed
+    assert finals(step(s, engine)) == ["ok let us"]
+    assert languages(engine) == ["it", "en", "en"]
+
+
+@pytest.mark.parametrize("fed", [0.0, 0.2])
+@pytest.mark.parametrize("language, decoded", [("en", "en"), ("es", "it")])
+def test_the_stream_ends_while_the_language_is_open(language, decoded, fed):
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["ok", "okay"])
+    hears(engine, language, 0.6, 1.0)
+    step(s, engine)
+    s.feed(pcm(fed))
+    assert s.flush(engine) == [{"final": "okay"}]
+    assert languages(engine) == ["it", decoded]
+
+
+def test_an_overflow_while_the_language_is_open_commits_the_oldest_words():
+    s = state(preferred="it", fallback="en", max_buffer_s=3.0)
+    engine = scripted(s, ["uno due tre quattro", "quattro cinque"])
+    hears(engine, "es", 0.6, 1.0)
+    step(s, engine, 3.0)
+    events = step(s, engine, 1.0)
+    assert finals(events) == ["uno due"]
+    assert languages(engine) == ["it", "it"] and len(engine.detect_calls) == 2
+
+
+def test_a_new_section_does_not_inherit_the_open_state():
+    # settled, committed, and then unsure again: the preferred language, open
+    s = state(preferred="it", fallback="en")
+    engine = scripted(s, ["Let us go.", "Let us go.", say("bene", start=2.0),
+                          say("bene", start=2.0)])
+    hears(engine, "en", 0.95)
+    assert finals(step(s, engine, 2.0) + step(s, engine)) == ["Let us go."]
+    hears(engine, "pt", 0.7, 1.0)
+    assert finals(step(s, engine) + step(s, engine)) == []
+    assert languages(engine) == ["en", "en", "it", "it"]
+
+
+@pytest.mark.parametrize("preferred, decoded", [(None, "fr"), ("en", "en")])
+def test_an_unsure_guess_settles_at_once_when_there_is_nothing_to_weigh(preferred, decoded):
+    s = state(preferred=preferred, fallback="en")
+    engine = scripted(s, ["bonjour", "bonjour"])
+    hears(engine, "fr", 0.2, 0.5)
+    assert finals(step(s, engine) + step(s, engine)) == ["bonjour"]
+    assert languages(engine) == [decoded] * 2 and len(engine.detect_calls) == 1
 
 
 def test_forced_language_never_detects():

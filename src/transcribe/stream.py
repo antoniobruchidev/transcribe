@@ -13,6 +13,10 @@ After a committed sentence end (``.``, ``?``, ``!``) the buffer is cut a little
 after that word (Whisper ends sentence-final words early; see ``_cut_after``)
 and the next sentence chooses its language again; so does an overflow commit,
 which keeps the buffer within ``max_buffer_s``.
+
+A second of speech is often not enough to tell its language, so with a
+preferred language the choice stays open until the evidence is good (see
+``_settled``). Until then the words are only partials, in the preferred language.
 """
 from __future__ import annotations
 
@@ -27,7 +31,7 @@ from functools import partial
 
 import numpy as np
 
-from transcribe.engine import Engine
+from transcribe.engine import Engine, Guess
 from transcribe.languages import choose
 
 SAMPLE_RATE = 16000
@@ -35,6 +39,8 @@ PASS_EVERY = SAMPLE_RATE  # samples of new audio between passes
 MARGIN = 0.12  # seconds: a re-decoded word's start moves less than this
 CUT_PAD = 0.3  # most audio kept past a sentence-final word's reported end
 CUT_GAP = 0.05  # least room left before the next word when padding a cut
+SURE = 0.8  # probability at which the fallback language is believed at once
+ENOUGH_SPEECH_S = 5.0  # speech after which the likeliest language is believed
 LANGUAGE = re.compile(r"[a-z]{2,3}")
 _CLOSERS = "\"'»”’)]"
 
@@ -75,6 +81,7 @@ class StreamState:
         self._offset = 0.0  # stream time of the buffer's first sample
         self._new = 0  # samples fed since the last pass
         self._language: str | None = None  # held for the current sentence
+        self._open = False  # the last pass could not settle the language
         self._decoded_in: str | None = None  # language of the last decode
         self._committed: list[_Word] = []  # committed words still near the buffer
         self._tail: _Word | None = None  # sentence-final word the buffer was cut after
@@ -117,6 +124,8 @@ class StreamState:
         while (agreed < min(len(self._prev), len(current))
                and _norm(self._prev[agreed].text) == _norm(current[agreed].text)):
             agreed += 1
+        if self._open:
+            agreed = 0  # maybe the wrong language: nothing is final yet
         self._prev = current[agreed:]
         if agreed:
             self._commit(current[:agreed], events)
@@ -125,8 +134,8 @@ class StreamState:
 
     def flush(self, engine: Engine) -> list[dict]:
         events, rest = self._queued, self._prev
-        if self._new and len(self._audio):
-            language = self._window_language(engine)
+        if (self._new or self._open) and len(self._audio):
+            language = self._window_language(engine, ending=True)
             if language is not None:
                 rest = self._hypothesis(engine, language)
         if rest:
@@ -135,20 +144,37 @@ class StreamState:
         return events
 
     # -- internals ---------------------------------------------------------
-    def _window_language(self, engine: Engine) -> str | None:
-        """The sentence's language; None when there is no audio or speech."""
+    def _window_language(self, engine: Engine, ending: bool = False) -> str | None:
+        """The sentence's language; None when there is no audio or speech.
+        ``ending``: no more audio will come to settle it."""
         if self.forced:
             return self.forced
         if not len(self._audio):
             return None
         if self._language is None:
-            detected = engine.detect(self._audio)
-            if not detected:
+            guess = engine.guess(self._audio)
+            if not guess.language:
                 return None
-            self._language = choose(detected, self.preferred, self.fallback)
-            if self._language != self._decoded_in:
+            self._language = language = self._settled(guess)
+            self._open = language is None
+            if language is None:
+                leaning = ending and guess.language == self.fallback
+                language = self.fallback if leaning else self.preferred
+            if language != self._decoded_in:
                 self._prev = []  # words heard in another language do not count
+            return language
         return self._language
+
+    def _settled(self, guess: Guess) -> str | None:
+        """The language to hold, or None while the evidence is too thin to leave
+        the preferred one. Short speech is often taken for some third language,
+        seldom surely for the fallback."""
+        language = choose(guess.language, self.preferred, self.fallback)
+        if (self.preferred is None or language == self.preferred
+                or (guess.language == self.fallback and guess.probability >= SURE)
+                or guess.speech_s >= ENOUGH_SPEECH_S):
+            return language
+        return None
 
     def _hypothesis(self, engine: Engine, language: str) -> list[_Word]:
         """This pass's words after the committed ones, in stream time."""
