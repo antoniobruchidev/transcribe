@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from transcribe.engine import Result, Segment, Word
+from transcribe.engine import Guess, Result, Segment, Word
 
 
 @dataclass
@@ -27,6 +27,8 @@ class FakeEngine:
     def __init__(self, script=None, language: str = "en"):
         self.script = script if script is not None else {}
         self.language = language
+        self.probability = 1.0
+        self.speech_s: float | None = None  # None: all of the audio
         self.detect_calls: list[np.ndarray] = []
         self.decode_calls: list[DecodeCall] = []
         self.raise_on: Exception | None = None
@@ -41,9 +43,13 @@ class FakeEngine:
             raise self.raise_on
 
     def detect(self, audio: np.ndarray) -> str:
+        return self.guess(audio).language
+
+    def guess(self, audio: np.ndarray) -> Guess:
         self.detect_calls.append(audio)
         self._gate()
-        return self.language
+        speech_s = len(audio) / 16000 if self.speech_s is None else self.speech_s
+        return Guess(self.language, self.probability, speech_s)
 
     def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
                word_timestamps: bool = False) -> Result:

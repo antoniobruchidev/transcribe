@@ -1,6 +1,6 @@
 import numpy as np
 
-from transcribe.engine import FasterWhisperEngine
+from transcribe.engine import FasterWhisperEngine, Guess
 
 
 class StubModel:
@@ -9,7 +9,7 @@ class StubModel:
 
     def detect_language(self, *args, **kwargs):
         self.detect_calls += 1
-        return "xx", 1.0, []
+        return "xx", 0.7, []
 
 
 def test_detect_silence_is_empty_without_asking_the_model():
@@ -17,6 +17,23 @@ def test_detect_silence_is_empty_without_asking_the_model():
     engine._model = StubModel()
     assert engine.detect(np.zeros(16000, np.float32)) == ""
     assert engine._model.detect_calls == 0
+
+
+def test_guess_on_silence():
+    engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
+    engine._model = StubModel()
+    assert engine.guess(np.zeros(16000, np.float32)) == Guess("", 0.0, 0.0)
+
+
+def test_guess_counts_only_speech(monkeypatch):
+    # ten seconds of audio in which the voice detector hears 0.5 + 1 seconds
+    monkeypatch.setattr("faster_whisper.vad.get_speech_timestamps", lambda audio: [
+        {"start": 80000, "end": 88000}, {"start": 100000, "end": 116000}])
+    engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
+    engine._model = StubModel()
+    audio = np.zeros(160000, np.float32)
+    assert engine.guess(audio) == Guess("xx", 0.7, 1.5)
+    assert engine.detect(audio) == "xx"
 
 
 class _W:

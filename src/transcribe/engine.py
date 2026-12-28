@@ -46,11 +46,22 @@ class Result:
     segments: list[Segment]
 
 
+@dataclass
+class Guess:
+    language: str  # "" when there is no speech
+    probability: float
+    speech_s: float  # seconds of speech it rests on, pauses left out
+
+
 class Engine(Protocol):
     """Audio is float32 mono 16 kHz."""
 
     def detect(self, audio: np.ndarray) -> str:
         """Language code, or "" when there is no speech."""
+        ...
+
+    def guess(self, audio: np.ndarray) -> Guess:
+        """``detect`` with how sure it is."""
         ...
 
     def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
@@ -76,14 +87,19 @@ class FasterWhisperEngine:
         self._model = WhisperModel(model, device=device, compute_type=compute_type)
 
     def detect(self, audio: np.ndarray) -> str:
+        return self.guess(audio).language
+
+    def guess(self, audio: np.ndarray) -> Guess:
         from faster_whisper.vad import get_speech_timestamps
 
         # detect_language does not fail on a no-speech clip: it runs the
         # encoder on padding and returns a hallucinated language. Check first.
-        if not get_speech_timestamps(audio):
-            return ""
-        language, _prob, _all = self._model.detect_language(audio, vad_filter=True)
-        return language or ""
+        speech = get_speech_timestamps(audio)
+        if not speech:
+            return Guess("", 0.0, 0.0)
+        language, probability, _all = self._model.detect_language(audio, vad_filter=True)
+        return Guess(language or "", probability,
+                     sum(s["end"] - s["start"] for s in speech) / 16000)
 
     def decode(self, audio: np.ndarray, language: str, prompt: str | None, *,
                word_timestamps: bool = False) -> Result:
