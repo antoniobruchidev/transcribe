@@ -9,15 +9,17 @@ five copies of a multi-gigabyte model in memory.
   [docs/stream-protocol.md](docs/stream-protocol.md)
 - One token per app, TLS for use over a tailnet, optional background
   service (systemd or launchd)
-- Runs on CPU, NVIDIA (CUDA) or AMD (ROCm) through faster-whisper
+- Runs on CPU, NVIDIA (CUDA), AMD (ROCm) or, as an experiment, the Apple GPU
+  through faster-whisper
 
 Audio and transcripts are never logged or written to disk. Logs name the app,
 the route, the duration and the status, nothing else.
 
 ## Requirements
 
-- Linux, or macOS on the CPU. The Mac side is tested on an Apple M2 with 8 GB of
-  memory, where `small` transcribes a minute of speech in about 9 seconds.
+- Linux or macOS. The Mac side is tested on an Apple M2 with 8 GB of memory,
+  where `small` transcribes a minute of speech in about 9 seconds on the CPU and
+  5 on the GPU.
 - Python 3.11 or newer, and [uv](https://docs.astral.sh/uv/) to install it.
 - With a GPU the default model is `large-v3`: about 3 GB of disk, and a few GB
   of RAM or GPU memory while it runs. On the CPU the default is `small`: about
@@ -48,8 +50,9 @@ The walkthrough asks for:
 
 1. **Device.** It defaults to what it detects: `amd` when `rocm-smi` or
    `/dev/kfd` exists, `nvidia` when `nvidia-smi` exists, otherwise `cpu`.
-   CPU runs the model as `int8`.
-2. **GPU libraries.** Both GPUs run as `cuda` / `float16`.
+   CPU runs the model as `int8`. On an Apple Silicon Mac you can also answer
+   `apple` (see [Apple GPU](#apple-gpu-experimental)).
+2. **GPU libraries.** NVIDIA and AMD both run as `cuda` / `float16`.
    - **NVIDIA:** nothing to download. The standard CTranslate2 install is
      already a CUDA build, but it needs the CUDA 12 cuBLAS library and cuDNN 9
      on the system (see faster-whisper's
@@ -72,9 +75,10 @@ The walkthrough asks for:
    English (the fallback language). Streams apply the same rule to each
    sentence. With no preferred language the detected language is used.
 4. **Model and compute type.** Defaults: `Systran/faster-whisper-small` with
-   `int8` on CPU, `Systran/faster-whisper-large-v3` with `float16` on GPU. A
-   model you chose before stays the suggestion. Setup also saves how long a clip
-   may take (`clip_timeout_s`, see [Limits](#limits)).
+   `int8` on CPU, `Systran/faster-whisper-large-v3` with `float16` on GPU (on an
+   Apple GPU, `small` with `float16`). A model you chose before stays the
+   suggestion. Setup also saves how long a clip may take (`clip_timeout_s`, see
+   [Limits](#limits)).
 5. It downloads the model, saves `~/.config/transcribe/config.json`, then runs
    a **self-test** in the installed environment, so a build or a missing
    library that cannot load the model on your GPU is caught here and not on
@@ -104,6 +108,19 @@ see [launchd](#launchd-macos).
 
 `transcribe download [model]` fetches a model on its own. `serve` runs fully
 offline and refuses to start when the model is missing, naming this command.
+
+### Apple GPU (experimental)
+
+On an Apple Silicon Mac, answer `apple` at the device question. Setup suggests
+`cpu` there because CTranslate2 calls its Apple backend experimental; once you
+have chosen `apple`, it suggests that. To go back, run setup again and choose
+`cpu`. The Python that runs transcribe must be an Apple Silicon one too.
+
+On an M2 with 8 GB, `small` takes about 1.2 seconds for a 5-second clip. You can
+type `large-v3-turbo` as the model for better text, but there it takes 3.5
+seconds, is too slow for live streams, sometimes adds or changes a word that the
+CPU gets right, and failed once with `IndexError: vector` for a reason we don't
+know.
 
 ## Tokens
 
@@ -235,7 +252,8 @@ needs `websockets>=14`.
 | Stream audio buffer | 30 s | oldest words are committed and cut |
 
 `clip_timeout_s` is set in `config.json` and must be a positive number of
-seconds. Setup writes the value for your device (240 or 120) and keeps
+seconds. Setup writes the value for your device (240 on a CPU or an Apple GPU,
+otherwise 120) and keeps
 any other value. A config without it uses 120 s.
 
 ## Use it with eyeball

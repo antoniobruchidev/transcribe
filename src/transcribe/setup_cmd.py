@@ -30,6 +30,7 @@ NVIDIA_LIBS = ("NVIDIA needs the CUDA 12 cuBLAS library and cuDNN 9 installed on
                "(see https://github.com/SYSTRAN/faster-whisper#gpu).")
 LANGUAGES = ("it", "en", "es", "fr", "de", "pt")
 DEVICES = ("cpu", "nvidia", "amd")
+APPLE_BACK = "To go back, run setup again and choose cpu."
 START_HINT = "systemctl --user enable --now transcribe"
 # restart, so a service that already runs picks up the new unit and config
 SERVICE_STEPS = (["daemon-reload"], ["enable", "transcribe"], ["restart", "transcribe"])
@@ -146,7 +147,7 @@ def _unit_text(executable: str) -> str:
 
 
 def _default_model(device: str) -> str:
-    return CPU_MODEL if device == "cpu" else GPU_MODEL
+    return CPU_MODEL if device in ("cpu", "mps") else GPU_MODEL
 
 
 def _suggested_model(saved: Settings, keys: set[str], device: str) -> str:
@@ -292,13 +293,19 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
               health: Callable[[Settings], dict | None] = probe_health,
               sleep: Callable[[float], None] = time.sleep,
               clock: Callable[[], float] = time.monotonic,
-              platform: str = sys.platform) -> int:
+              platform: str = sys.platform,
+              machine: str = os.uname().machine) -> int:
     saved = settings = load_settings()
     keys = saved_keys()
     executable = _executable()
     installed_bin: str | None = None
 
-    device = _choose(ask, "Device (cpu, nvidia, amd)", detect_gpu(), lambda a: a in DEVICES)
+    devices, suggested = DEVICES, detect_gpu()
+    if platform == "darwin" and machine == "arm64":
+        devices += ("apple",)
+        if saved.device == "mps":  # chosen earlier; never suggested by itself
+            suggested = "apple"
+    device = _choose(ask, f"Device ({', '.join(devices)})", suggested, lambda a: a in devices)
     wheel = None
     if device == "amd":
         say(f"AMD needs a ROCm build of CTranslate2. Download the wheel for your system "
@@ -308,6 +315,9 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             device = "cpu"
     if device == "cpu":
         settings = replace(settings, device="cpu", compute_type="int8")
+    elif device == "apple":
+        say(f"The Apple GPU support in CTranslate2 is experimental. {APPLE_BACK}")
+        settings = replace(settings, device="mps", compute_type="float16")
     elif device == "nvidia":
         # the standard CTranslate2 wheel is already a CUDA build
         say(NVIDIA_LIBS + " The self-test below checks them.")
@@ -338,7 +348,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
         say(f"A clip recognised as anything other than {lang} is transcribed again in English.")
     settings = replace(settings, preferred_language=lang)
 
-    kind = "cpu" if device == "cpu" else "gpu"
+    # an Apple GPU is nearer to a CPU than to a graphics card: same model and clip limit
+    kind = "cpu" if device in ("cpu", "apple") else "gpu"
     model = _choose(ask, "Model", _suggested_model(saved, keys, kind), bool)
     compute = _choose(ask, "Compute type", settings.compute_type, bool)
     settings = replace(settings, model=model, compute_type=compute,
@@ -364,6 +375,8 @@ def run_setup(ask: Callable[[str], str], say: Callable[[str], None],
             say(f"Test transcription failed: {e}")
             if device == "nvidia":
                 say(NVIDIA_LIBS)
+            elif device == "apple":
+                say(APPLE_BACK)
             return 1
     say("Test transcription succeeded.")
 

@@ -89,7 +89,8 @@ class Rig:
                          detect_gpu=lambda: self.detect, capture=self.capture,
                          source=lambda: self.source, health=self.health,
                          sleep=self.sleep, clock=lambda: self.now,
-                         platform=kw.pop("platform", "linux"), **kw)
+                         platform=kw.pop("platform", "linux"),
+                         machine=kw.pop("machine", "x86_64"), **kw)
 
     def health(self, settings):
         self.probed.append(settings)
@@ -808,3 +809,92 @@ def test_cpu_at_the_wheel_question_continues_as_a_cpu_setup(reply):
     assert rig.ran == [] and len(rig.tested) == 1
     s = load_settings()
     assert (s.device, s.compute_type, s.model, s.clip_timeout_s) == ("cpu", "int8", SMALL, 240)
+
+
+# -- the Apple GPU ------------------------------------------------------------
+
+MAC = {"platform": "darwin", "machine": "arm64"}
+
+
+def mac_setup(device="", model=""):
+    rig = Rig(device, "en", model, "", "n")
+    assert rig.run(**MAC) == 0
+    return rig
+
+
+def test_apple_silicon_offers_its_gpu_but_suggests_the_cpu():
+    rig = mac_setup()
+    assert rig.ask.prompts[0] == "Device (cpu, nvidia, amd, apple) [cpu]: "
+    assert load_settings().device == "cpu"
+    assert not said(rig, "experimental")
+
+
+@pytest.mark.parametrize("platform, machine", [
+    ("linux", "x86_64"), ("linux", "arm64"), ("linux", "aarch64"), ("darwin", "x86_64"),
+])
+def test_no_apple_gpu_elsewhere(platform, machine):
+    rig = Rig("apple", "cpu", "en", "", "", "n")
+    assert rig.run(platform=platform, machine=machine) == 0
+    assert rig.ask.prompts[:2] == ["Device (cpu, nvidia, amd) [cpu]: "] * 2
+    assert load_settings().device == "cpu"
+
+
+def test_apple_setup():
+    rig = mac_setup("apple")
+    s = load_settings()
+    assert (s.device, s.compute_type, s.model, s.clip_timeout_s) == ("mps", "float16", SMALL, 240)
+    assert rig.ran == [] and rig.tested == [s]
+    [line] = [t for t in rig.said if "experimental" in t]
+    assert "run setup again and choose cpu" in line
+
+
+@pytest.mark.parametrize("model", ["", "large-v3-turbo", LARGE])
+@pytest.mark.parametrize("device, saved", [("apple", "mps"), ("cpu", "cpu")])
+def test_enter_through_a_second_mac_setup_changes_nothing(device, saved, model):
+    mac_setup(device, model)
+    before = load_settings()
+    again = mac_setup()
+    assert again.ask.prompts[0].endswith(f"[{device}]: ")
+    assert load_settings() == before
+    assert (before.device, before.model) == (saved, model or SMALL)
+
+
+@pytest.mark.parametrize("first, second", [("cpu", "apple"), ("apple", "cpu")])
+@pytest.mark.parametrize("model", ["", "large-v3-turbo"])
+def test_the_model_stays_when_a_mac_changes_device(first, second, model):
+    mac_setup(first, model)
+    mac_setup(second)
+    assert load_settings().model == (model or SMALL)
+
+
+def test_a_default_of_the_apple_gpu_is_not_a_choice_elsewhere():
+    mac_setup("apple")  # then the config moves to a computer with an NVIDIA card
+    assert run_once("nvidia").downloaded == [LARGE]
+
+
+def test_a_saved_apple_gpu_is_not_suggested_where_it_cannot_run():
+    save_settings(Settings(device="mps", compute_type="float16", model=SMALL))
+    rig = Rig("", "en", "", "", "n")
+    assert rig.run() == 0
+    assert rig.ask.prompts[0] == "Device (cpu, nvidia, amd) [cpu]: "
+    assert (load_settings().device, load_settings().compute_type) == ("cpu", "int8")
+
+
+def test_a_failed_apple_self_test_says_how_to_go_back():
+    rig = Rig("apple", "en", "", "", test_result=IndexError("vector"))
+    assert rig.run(**MAC) == 1
+    assert "Test transcription failed: vector" in rig.said[-2]
+    assert "run setup again and choose cpu" in rig.said[-1]
+
+
+def test_a_failed_cpu_self_test_on_a_mac_has_no_gpu_advice():
+    rig = Rig("cpu", "en", "", "", test_result=RuntimeError("bad"))
+    assert rig.run(**MAC) == 1
+    assert not said(rig, "choose cpu")
+
+
+def test_the_service_starts_with_the_apple_gpu():
+    rig = Rig("apple", "en", "", "")
+    assert rig.run(service=True, **MAC) == 0
+    assert [c[1] for c in rig.captured] == ["bootout", "enable", "bootstrap"]
+    assert said(rig, f"transcribe is running with {SMALL}")
