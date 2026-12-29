@@ -298,21 +298,22 @@ def test_settling_on_the_fallback_drops_the_provisional_words():
 
 
 @pytest.mark.parametrize("fed", [0.0, 0.2])
-@pytest.mark.parametrize("language, decoded", [("en", "en"), ("es", "it")])
-def test_the_stream_ends_while_the_language_is_open(language, decoded, fed):
+@pytest.mark.parametrize("language", ["en", "es"])
+def test_a_stream_that_ends_unsure_stays_in_the_preferred_language(language, fed):
     s = state(preferred="it", fallback="en")
     engine = scripted(s, ["ok", "okay"])
-    hears(engine, language, 0.6, 1.0)
+    hears(engine, language, 0.79, 1.0)
     step(s, engine)
     s.feed(pcm(fed))
     assert s.flush(engine) == [{"final": "okay"}]
-    assert languages(engine) == ["it", decoded]
+    assert languages(engine) == ["it", "it"]
 
 
-def test_a_pause_settles_a_short_unclear_utterance():
+@pytest.mark.parametrize("language", ["en", "es"])
+def test_a_pause_settles_a_short_unclear_utterance(language):
     s = state(preferred="it", fallback="en")
     engine = scripted(s, ["Sì", "Sì", "Sì"])
-    hears(engine, "es", 0.6, 1.0)
+    hears(engine, language, 0.6, 1.0)
     assert finals(step(s, engine)) == []
     engine.pause_s = 1.9
     assert finals(step(s, engine)) == []

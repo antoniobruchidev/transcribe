@@ -174,7 +174,7 @@ class StreamState:
                 or guess.speech_s >= ENOUGH_SPEECH_S):
             return language
         if complete:
-            return self.fallback if guess.language == self.fallback else self.preferred
+            return self.preferred
         return None
 
     def _hypothesis(self, engine: Engine, language: str) -> list[_Word]:

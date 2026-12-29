@@ -38,9 +38,11 @@ that ends a sentence (`.`, `?`, `!`) the buffer is cut and the next sentence
 chooses its language again (preferred language if recognised, else the
 fallback), unless the stream forced one. A second of speech is often too little
 to tell the language, so a sentence starts in the preferred language and leaves it
-only when the fallback is at least 80% likely, or after 5 seconds of speech. Until
-the language is clear you get only partials, and they may change language. The
-buffer never holds more than 30 s; when it fills, the oldest unconfirmed words are committed.
+only when the fallback is at least 80% likely, or when 5 seconds of speech are
+still not recognised as the preferred language. If the speech stops before that
+(a 2-second pause, or the end of the stream), the preferred language is kept.
+Until the language is clear you get only partials, and they may change language.
+The buffer never holds more than 30 s; when it fills, the oldest unconfirmed words are committed.
 
 ## Close codes
 

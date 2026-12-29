@@ -46,15 +46,21 @@ language is open, every pass guesses again on the whole section:
 | Anything else, 5 seconds of speech or more | settled by today's rule: fallback |
 | Anything else, less speech | open: decoded in the preferred language |
 
-- Seconds of speech are counted by the voice detector, so a pause before a short
-  "ok" does not count as evidence.
+- Seconds of speech are counted by the voice detector, with pauses of a quarter
+  of a second or more left out, so silence does not count as evidence.
 - While the language is open, words are sent only as `partial`. Nothing becomes
   `final` and the buffer is not cut at a sentence end. Once settled on the
   preferred language, the words of the previous pass count towards agreement, so
   the finals follow at once. Settled on the fallback, they are dropped, as today
   when the language changes.
-- If the stream ends while the language is open, the fallback is used when it was
-  the most likely language, otherwise the preferred one.
+- After a pause of 2 seconds nothing more will come soon, so an open language is
+  settled on the preferred one. (Added after the review: a short unclear
+  word followed by silence would have waited for the 30-second cut.)
+- If the stream ends while the language is open, the preferred language is used.
+  (Changed after measuring more voices: using the fallback when it was the best
+  guess turned 12 of 240 short Italian pieces into English with `small`, and 4 of
+  240 with `large-v3`. Now none; instead 3 and 1 of 116 short English pieces stay
+  in Italian, all with 1 second of audio.)
 - If the buffer is cut at 30 seconds while the language is open, the oldest words
   become final, as today.
 - When the preferred language is also the fallback there is nothing to choose:
@@ -65,7 +71,8 @@ language is open, every pass guesses again on the whole section:
 
 **Accepted.** In unclear cases finals come up to about 5 seconds of speech later.
 A third language is shown as text in the preferred language until it settles. Two
-short sentences in different languages can be judged together.
+short sentences in different languages can be judged together. A very short
+English utterance ("thank you") can come out in the preferred language.
 
 ## Checks
 
@@ -75,4 +82,7 @@ short sentences in different languages can be judged together.
   GPU: no pass in English. An English recording: English within two passes.
   Italian and English joined: each part in its own language.
 - More voices, from public recordings of several speakers in both languages,
-  to check the 0.8 and 5-second limits before merging.
+  to check the 0.8 and 5-second limits before merging. Done with 20 Italian and
+  17 English speakers reading aloud: Italian never scored above 0.75 as English.
+  In continuous speech `large-v3` started 60 of 60 Italian sections right and
+  `small` 57 of 60; both got all 29 English ones.

@@ -73,7 +73,8 @@ The walkthrough asks for:
    `pt` are suggested. The rule: a clip recognised as the preferred language is
    transcribed in it; a clip recognised as anything else is transcribed again in
    English (the fallback language). Streams apply the same rule to each
-   sentence. With no preferred language the detected language is used.
+   sentence, once they have heard enough to be sure of its language. With no
+   preferred language the detected language is used.
 4. **Model and compute type.** Defaults: `Systran/faster-whisper-small` with
    `int8` on CPU, `Systran/faster-whisper-large-v3` with `float16` on GPU (on an
    Apple GPU, `small` with `float16`). A model you chose before stays the
